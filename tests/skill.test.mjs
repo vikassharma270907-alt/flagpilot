@@ -228,6 +228,29 @@ describe('Track 04: flagsmith-release-autopilot Agent Skill', () => {
     assert.ok(result.summary.healthy >= 1);
   });
 
+  it('common.py build_cli_env normalizes FLAGSMITH_SDK_API_URL and sets host-scoped API key', () => {
+    const pyCheck = [
+      'import sys, json',
+      'sys.dont_write_bytecode = True',
+      `sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})`,
+      'from common import build_cli_env',
+      'env = build_cli_env({"FLAGSMITH_URL": "http://localhost:8200/api/v1", "FLAGSMITH_ADMIN_TOKEN": "test_key_placeholder"})',
+      'print(json.dumps({"api": env.get("FLAGSMITH_API_URL"), "sdk": env.get("FLAGSMITH_SDK_API_URL"), "key": env.get("FLAGSMITH_API_KEY"), "scoped": env.get("FLAGSMITH_API_KEY_localhost_8200")}))',
+    ].join('; ');
+    const res = spawnSync('python', ['-B', '-c', pyCheck], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 10000,
+      shell: false,
+    });
+    assert.equal(res.status, 0, `common.py check failed: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.api, 'http://localhost:8200');
+    assert.equal(parsed.sdk, 'http://localhost:8200');
+    assert.equal(parsed.key, 'test_key_placeholder');
+    assert.equal(parsed.scoped, 'test_key_placeholder');
+  });
+
   it('Python scripts contain zero dangerous patterns and pass NVIDIA SkillSpector with 0 critical/high findings', () => {
     const pyFiles = fs.readdirSync(SCRIPTS_DIR).filter((f) => f.endsWith('.py'));
     assert.equal(pyFiles.length, 5);

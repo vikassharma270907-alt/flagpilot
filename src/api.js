@@ -432,6 +432,8 @@ export function normalizeExperimentMetrics(payload, phaseFallback = 'custom') {
       phase: payload.phase || phaseFallback,
       source: payload.source || 'simulated_preview',
     });
+    model.warehouseRefreshing = Boolean(payload.warehouseRefreshing);
+    model.note = payload.note || null;
     if (typeof payload.winProbability === 'number' && payload.credibleInterval) {
       model.winProb = payload.winProbability;
       model.winProbability = payload.winProbability;

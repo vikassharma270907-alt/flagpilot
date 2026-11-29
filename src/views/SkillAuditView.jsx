@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   Brain,
   Shield,
@@ -30,14 +30,14 @@ const STAGES = [
 const FALLBACK_AUDIT = normalizeSkillAudit([
   {
     operation: 'flag_list',
-    command: 'flagsmith flag list --json --jq "[.[] | {name: .feature.name, enabled: .enabled}]"',
+    command: 'flagsmith flag list --json --jq "[.[] | {name: .feature, enabled: .enabled}]"',
     raw: { bytes: 24800, tokens_char_div4: 6200 },
     filtered: { bytes: 1120, tokens_char_div4: 280 },
     reduction: { tokens_char_div4_reduction_pct: 95.5 },
   },
   {
     operation: 'segment_blast_radius',
-    command: 'flagsmith flag get --feature rate_limiter_v2 --json --jq "{segments: [.segment_overrides[]?]}"',
+    command: 'flagsmith flag list --feature rate_limiter_v2 --json --jq "{segments: [.[]?]}"',
     raw: { bytes: 8400, tokens_char_div4: 2100 },
     filtered: { bytes: 440, tokens_char_div4: 110 },
     reduction: { tokens_char_div4_reduction_pct: 94.8 },
@@ -51,7 +51,7 @@ const FALLBACK_AUDIT = normalizeSkillAudit([
   },
   {
     operation: 'identity_eval',
-    command: 'flagsmith identity get --identifier user_42 --json --jq "[.flags[] | {name: .feature.name, value: .feature_state_value}]"',
+    command: 'flagsmith evaluate --identity user_42 --json --jq "[.flags | to_entries[] | {name: .key, value: .value.value}]"',
     raw: { bytes: 5200, tokens_char_div4: 1300 },
     filtered: { bytes: 360, tokens_char_div4: 90 },
     reduction: { tokens_char_div4_reduction_pct: 93.1 },
@@ -61,11 +61,20 @@ const FALLBACK_AUDIT = normalizeSkillAudit([
 export default function SkillAuditView() {
   const [audit, setAudit] = useState(null);
   const [loading, setLoading] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const runAudit = useCallback(async () => {
     setLoading(true);
     try {
       const data = await fetchSkillAudit();
+      if (!mountedRef.current) return;
       if (data) {
         setAudit(data);
         return;
@@ -73,9 +82,11 @@ export default function SkillAuditView() {
     } catch {
       // Fallback below
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
-    setAudit(FALLBACK_AUDIT);
+    if (mountedRef.current) {
+      setAudit({ ...FALLBACK_AUDIT, source: 'offline-fixture' });
+    }
   }, []);
 
   useEffect(() => {
@@ -87,9 +98,11 @@ export default function SkillAuditView() {
       {/* 3-stage agentskills.io architecture */}
       <section className="space-y-3">
         <div className="flex items-center gap-2">
-          <Layers size={16} strokeWidth={1.5} className="text-[#94A3B8]" />
+          <Layers size={16} strokeWidth={1.5} className="text-[#94A3B8] shrink-0" />
           <h2 className="text-sm font-medium text-[#CBD5E1]">
-            <span className="font-mono text-[#16A34A]">skills/flagsmith-release-autopilot</span>{' '}
+            <span className="font-mono text-[#16A34A] break-all">
+              skills/flagsmith-release-autopilot
+            </span>{' '}
             progressive disclosure
           </h2>
         </div>
@@ -129,12 +142,12 @@ export default function SkillAuditView() {
         </div>
 
         {audit && (
-          <div className="card p-5 space-y-4">
+          <div className="card p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center gap-3 text-xs text-[#94A3B8]">
               <span className="font-mono text-[#CBD5E1]">{audit.skill}</span>
-              <span className="text-[rgba(148,163,184,0.3)]">|</span>
+              <span className="text-[rgba(148,163,184,0.3)]" aria-hidden="true">|</span>
               <span className="font-mono tabular-nums">v{audit.version}</span>
-              <span className="text-[rgba(148,163,184,0.3)]">|</span>
+              <span className="text-[rgba(148,163,184,0.3)]" aria-hidden="true">|</span>
               <span className="font-mono">{audit.source}</span>
             </div>
 
@@ -213,11 +226,15 @@ export default function SkillAuditView() {
             <h2 className="text-sm font-medium text-[#CBD5E1]">SkillSpector security scan</h2>
           </div>
 
-          <div className="card p-4 space-y-3 status-rail status-rail--active pl-5">
+          <div
+            className={`card p-4 space-y-3 status-rail ${
+              audit.security.passed ? 'status-rail--active' : 'status-rail--incident'
+            } pl-5`}
+          >
             <div className="flex flex-wrap items-center gap-4 text-xs">
               <span
                 className={`inline-flex items-center gap-1.5 font-medium ${
-                  audit.security.passed ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                  audit.security.passed ? 'text-[#16A34A]' : 'text-[#F87171]'
                 }`}
               >
                 {audit.security.passed ? (
@@ -230,13 +247,13 @@ export default function SkillAuditView() {
 
               <span className="text-[#94A3B8] font-mono tabular-nums">
                 Critical:{' '}
-                <span className={audit.security.critical > 0 ? 'text-[#DC2626]' : 'text-[#16A34A]'}>
+                <span className={audit.security.critical > 0 ? 'text-[#F87171]' : 'text-[#16A34A]'}>
                   {audit.security.critical}
                 </span>
               </span>
               <span className="text-[#94A3B8] font-mono tabular-nums">
                 High:{' '}
-                <span className={audit.security.high > 0 ? 'text-[#DC2626]' : 'text-[#16A34A]'}>
+                <span className={audit.security.high > 0 ? 'text-[#F87171]' : 'text-[#16A34A]'}>
                   {audit.security.high}
                 </span>
               </span>
@@ -261,7 +278,7 @@ export default function SkillAuditView() {
                     <span
                       className={`shrink-0 px-1.5 py-0.5 rounded font-mono ${
                         f.severity === 'critical' || f.severity === 'high'
-                          ? 'bg-[#DC2626]/10 text-[#DC2626]'
+                          ? 'bg-[#DC2626]/10 text-[#F87171]'
                           : f.severity === 'medium'
                           ? 'bg-[#D97706]/10 text-[#D97706]'
                           : 'bg-[#94A3B8]/10 text-[#CBD5E1]'

@@ -233,7 +233,11 @@ describe('bayesian-safety-gate-and-analyzer', async () => {
     assert.equal(outcome.blockedBySafetyGate, false);
     assert.equal(outcome.proposal.status, 'PENDING');
     assert.ok(outcome.proposal.command.includes('flagsmith flag update onboarding_experience_mode'));
+    assert.ok(outcome.proposal.command.includes('--weight variant_interactive_runner=100'));
+    assert.ok(outcome.proposal.command.includes('--yes'));
     assert.ok(outcome.proposal.rollbackCommand.includes('control_static_docs'));
+    assert.ok(outcome.proposal.rollbackCommand.includes('--weight variant_interactive_runner=0'));
+    assert.ok(!outcome.proposal.command.includes('control='));
     assert.ok(outcome.removalDiff.includes('control_static_docs'));
     assert.equal(mutated, false);
   });
@@ -575,6 +579,9 @@ describe('http-endpoints', async () => {
     });
 
     const auditRes = await fetchLocal(app, 'GET', '/api/skill/audit');
+    if (!auditRes.body.tokenComparison?.reduction) {
+      console.log('AUDIT RES DEBUG:', JSON.stringify(auditRes.body, null, 2));
+    }
     assert.equal(auditRes.status, 200);
     assert.equal(auditRes.body.skill, 'flagsmith-release-autopilot');
     assert.ok(auditRes.body.tokenComparison);
@@ -582,5 +589,342 @@ describe('http-endpoints', async () => {
     assert.ok(Array.isArray(auditRes.body.operations));
     assert.equal(auditRes.body.operations.length, 4);
     assert.ok(auditRes.body.security);
+  });
+});
+
+// ─────────────────────────────────────────────────────────
+// 5. Flagsmith Auth, CLI Env & v2.295.2 Experiment Schema Tests
+// ─────────────────────────────────────────────────────────
+describe('flagsmith-client-auth-and-v2-schema', async () => {
+  const {
+    buildAuthHeader,
+    buildCliEnv,
+    getHostScopedApiKeyEnvName,
+    apiGet,
+    parseExperimentResultsPayload,
+    parseExperimentExposuresPayload,
+    getExperimentSummary,
+    buildRolloutCliArgs,
+    buildRolloutPatchPayload,
+    rolloutExperiment,
+  } = await import('../server/flagsmith-client.mjs');
+
+  it('uses Token for 40-char hex user tokens and Api-Key for Master API Keys', () => {
+    const hexToken = 'a'.repeat(40);
+    assert.equal(buildAuthHeader(hexToken), `Token ${hexToken}`);
+    assert.equal(buildAuthHeader('org_key_prefix.secret_part_123'), 'Api-Key org_key_prefix.secret_part_123');
+    assert.equal(buildAuthHeader('Api-Key already_prefixed'), 'Api-Key already_prefixed');
+    assert.equal(buildAuthHeader(''), '');
+  });
+
+  it('sends Api-Key for Master API Key and Token for 40-char hex token in adminRequest', async () => {
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+      seenHeaders.push(req.headers.authorization);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+
+    const prevUrl = process.env.FLAGSMITH_URL;
+    const prevTok = process.env.FLAGSMITH_ADMIN_TOKEN;
+    try {
+      process.env.FLAGSMITH_URL = `http://127.0.0.1:${port}`;
+      process.env.FLAGSMITH_ADMIN_TOKEN = 'org_master_prefix.secret_xyz';
+      await apiGet('organisations/');
+
+      process.env.FLAGSMITH_ADMIN_TOKEN = 'b'.repeat(40);
+      await apiGet('organisations/');
+
+      assert.equal(seenHeaders[0], 'Api-Key org_master_prefix.secret_xyz');
+      assert.equal(seenHeaders[1], `Token ${'b'.repeat(40)}`);
+    } finally {
+      server.close();
+      if (prevUrl === undefined) delete process.env.FLAGSMITH_URL;
+      else process.env.FLAGSMITH_URL = prevUrl;
+      if (prevTok === undefined) delete process.env.FLAGSMITH_ADMIN_TOKEN;
+      else process.env.FLAGSMITH_ADMIN_TOKEN = prevTok;
+    }
+  });
+
+  it('computes host-scoped CLI v2 env vars matching flagsmith.exe conventions', () => {
+    assert.equal(getHostScopedApiKeyEnvName('http://localhost:8200'), 'FLAGSMITH_API_KEY_localhost_8200');
+    assert.equal(getHostScopedApiKeyEnvName('http://127.0.0.1:8200'), 'FLAGSMITH_API_KEY_127_0_0_1_8200');
+    assert.equal(getHostScopedApiKeyEnvName('http://my-host-1.local:8200'), 'FLAGSMITH_API_KEY_my__host__1_local_8200');
+    assert.equal(getHostScopedApiKeyEnvName('https://api.flagsmith.com'), 'FLAGSMITH_API_KEY');
+  });
+
+  it('populates FLAGSMITH_API_KEY, host-scoped key, FLAGSMITH_TOKEN, and FLAGSMITH_SDK_API_URL without /api/v1', () => {
+    const env = buildCliEnv(
+      {
+        flagsmithUrl: 'http://localhost:8200',
+        adminToken: 'master.secret',
+        projectId: '12',
+      },
+      {}
+    );
+    assert.equal(env.FLAGSMITH_API_KEY, 'master.secret');
+    assert.equal(env.FLAGSMITH_API_KEY_localhost_8200, 'master.secret');
+    assert.equal(env.FLAGSMITH_TOKEN, 'master.secret');
+    assert.equal(env.FLAGSMITH_API_URL, 'http://localhost:8200');
+    assert.equal(env.FLAGSMITH_SDK_API_URL, 'http://localhost:8200');
+    assert.equal(env.FLAGSMITH_PROJECT, '12');
+
+    const hexToken = 'c'.repeat(40);
+    const hexEnv = buildCliEnv(
+      { flagsmithUrl: 'http://localhost:8200', adminToken: hexToken },
+      { FLAGSMITH_API_KEY: 'stale' }
+    );
+    assert.equal(hexEnv.FLAGSMITH_ACCESS_TOKEN_localhost_8200, hexToken);
+    assert.equal(hexEnv.FLAGSMITH_API_KEY, undefined);
+  });
+
+  it('parses real Flagsmith v2.295.2 results.payload.metrics[0] and exposures.payload.timeseries.points', () => {
+    const liveResults = {
+      results: {
+        is_final: false,
+        payload: {
+          metrics: [
+            {
+              variants: {
+                control: { n: 197, sum: 56, sum_squares: 56 },
+                variant_interactive_runner: { n: 203, sum: 101, sum_squares: 101 },
+              },
+              inference: {
+                variant_interactive_runner: {
+                  lift: 0.75026,
+                  ci_low: 0.292,
+                  ci_high: 1.2085,
+                  chance_to_win: 0.99933,
+                },
+              },
+            },
+          ],
+        },
+      },
+    };
+    const liveExposures = {
+      exposures: {
+        payload: {
+          timeseries: {
+            points: [
+              { bucket: '2026-11-29T13:00:00+00:00', new_identities: { control: 197, variant_interactive_runner: 203 } },
+            ],
+          },
+        },
+      },
+    };
+
+    const parsed = parseExperimentResultsPayload(liveResults);
+    assert.equal(parsed.controlTotal, 197);
+    assert.equal(parsed.controlConversions, 56);
+    assert.equal(parsed.variantTotal, 203);
+    assert.equal(parsed.variantConversions, 101);
+    assert.equal(parsed.inference.chance_to_win, 0.99933);
+
+    const emptyWarehouse = parseExperimentResultsPayload({
+      results: {
+        payload: {
+          metrics: [{ variants: { control: { n: 0, sum: 0 }, variant_interactive_runner: { n: 0, sum: 0 } } }],
+        },
+      },
+    });
+    assert.equal(emptyWarehouse, null);
+
+    const exp = parseExperimentExposuresPayload(liveExposures);
+    assert.equal(exp.total, 400);
+    assert.equal(exp.byVariant.control, 197);
+    assert.equal(exp.byVariant.variant_interactive_runner, 203);
+  });
+
+  it('builds safe rollout CLI args and REST PATCH payloads without nonexistent MV control keys', () => {
+    const mvVariants = [{ id: 1, key: 'variant_interactive_runner', value: 'variant_interactive_runner' }];
+    const winArgs = buildRolloutCliArgs({
+      featureName: 'onboarding_experience_mode',
+      winningVariant: 'variant_interactive_runner',
+      targetEnvKey: 'prod_key',
+      flagsmithUrl: 'http://localhost:8200',
+      variants: mvVariants,
+    });
+    assert.ok(winArgs.includes('--weight'));
+    assert.ok(winArgs.includes('variant_interactive_runner=100'));
+    assert.ok(winArgs.includes('--yes'));
+    assert.ok(!winArgs.some((a) => a.startsWith('control=')));
+    assert.ok(!winArgs.some((a) => a.startsWith('control_static_docs=')));
+
+    const rollbackArgs = buildRolloutCliArgs({
+      featureName: 'onboarding_experience_mode',
+      winningVariant: 'control_static_docs',
+      targetEnvKey: 'prod_key',
+      flagsmithUrl: 'http://localhost:8200',
+      variants: mvVariants,
+    });
+    assert.ok(rollbackArgs.includes('variant_interactive_runner=0'));
+    assert.ok(!rollbackArgs.some((a) => a.startsWith('control_static_docs=')));
+
+    const patchPayload = buildRolloutPatchPayload({
+      featureObj: {
+        id: 5,
+        name: 'onboarding_experience_mode',
+        multivariate_options: [{ id: 1, key: 'variant_interactive_runner', string_value: 'variant_interactive_runner' }],
+      },
+      targetState: {
+        id: 10,
+        feature: 5,
+        enabled: false,
+        feature_state_value: 'control_static_docs',
+        multivariate_feature_state_values: [{ id: 2, multivariate_feature_option: 1, percentage_allocation: 50 }],
+      },
+      winningVariant: 'variant_interactive_runner',
+    });
+    assert.equal(patchPayload.enabled, true);
+    assert.equal(patchPayload.feature_state_value, 'variant_interactive_runner');
+    assert.deepEqual(patchPayload.multivariate_feature_state_values, [
+      { id: 2, multivariate_feature_option: 1, percentage_allocation: 100 },
+    ]);
+  });
+
+  it('rolloutExperiment REST path patches Prod featurestate with 100% MV allocation and stops experiment', async () => {
+    const origFetch = globalThis.fetch;
+    const prevEnv = {
+      FLAGSMITH_URL: process.env.FLAGSMITH_URL,
+      FLAGSMITH_ADMIN_TOKEN: process.env.FLAGSMITH_ADMIN_TOKEN,
+      FLAGSMITH_PROJECT_ID: process.env.FLAGSMITH_PROJECT_ID,
+      FLAGSMITH_DEV_ENV_KEY: process.env.FLAGSMITH_DEV_ENV_KEY,
+      FLAGSMITH_PROD_ENV_KEY: process.env.FLAGSMITH_PROD_ENV_KEY,
+      FLAGSMITH_EXPERIMENT_ID: process.env.FLAGSMITH_EXPERIMENT_ID,
+    };
+
+    const requests = [];
+    process.env.FLAGSMITH_URL = 'http://127.0.0.1:8999';
+    process.env.FLAGSMITH_ADMIN_TOKEN = 'prefix.secret';
+    process.env.FLAGSMITH_PROJECT_ID = '1';
+    process.env.FLAGSMITH_DEV_ENV_KEY = 'dev_key';
+    process.env.FLAGSMITH_PROD_ENV_KEY = 'prod_key';
+    process.env.FLAGSMITH_EXPERIMENT_ID = '1';
+
+    globalThis.fetch = async (url, init = {}) => {
+      const s = String(url);
+      const method = init.method || 'GET';
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url: s, body });
+
+      if (s.includes('/environments/prod_key/featurestates/10/')) {
+        return new Response(JSON.stringify({ id: 10, ...body }), { status: 200 });
+      }
+      if (s.includes('/environments/prod_key/featurestates/')) {
+        return new Response(JSON.stringify({
+          results: [{
+            id: 10,
+            feature: 5,
+            enabled: false,
+            feature_state_value: 'control_static_docs',
+            multivariate_feature_state_values: [{ id: 2, multivariate_feature_option: 1, percentage_allocation: 50 }],
+          }],
+        }), { status: 200 });
+      }
+      if (s.includes('/projects/1/features/')) {
+        return new Response(JSON.stringify({
+          results: [{
+            id: 5,
+            name: 'onboarding_experience_mode',
+            multivariate_options: [{ id: 1, key: 'variant_interactive_runner', string_value: 'variant_interactive_runner' }],
+          }],
+        }), { status: 200 });
+      }
+      if (s.includes('/experiments/1/stop/')) {
+        return new Response(JSON.stringify({ status: 'completed' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    try {
+      const res = await rolloutExperiment('1', {
+        featureName: 'onboarding_experience_mode',
+        winningVariant: 'variant_interactive_runner',
+        envKey: 'prod',
+        useCli: false,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.method, 'rest');
+      const patchReq = requests.find((r) => r.method === 'PATCH');
+      assert.ok(patchReq);
+      assert.equal(patchReq.body.enabled, true);
+      assert.equal(patchReq.body.feature_state_value, 'variant_interactive_runner');
+      assert.equal(patchReq.body.multivariate_feature_state_values[0].percentage_allocation, 100);
+      const stopReq = requests.find((r) => r.url.includes('/environments/dev_key/experiments/1/stop/'));
+      assert.ok(stopReq, 'should stop experiment on dev environment');
+    } finally {
+      globalThis.fetch = origFetch;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('getExperimentSummary returns source: "live" with 99.9% win prob against mocked v2.295.2 API', async () => {
+    const origFetch = globalThis.fetch;
+    const prevEnv = {
+      FLAGSMITH_URL: process.env.FLAGSMITH_URL,
+      FLAGSMITH_ADMIN_TOKEN: process.env.FLAGSMITH_ADMIN_TOKEN,
+      FLAGSMITH_PROJECT_ID: process.env.FLAGSMITH_PROJECT_ID,
+      FLAGSMITH_DEV_ENV_KEY: process.env.FLAGSMITH_DEV_ENV_KEY,
+      FLAGSMITH_EXPERIMENT_ID: process.env.FLAGSMITH_EXPERIMENT_ID,
+    };
+
+    process.env.FLAGSMITH_URL = 'http://localhost:8200';
+    process.env.FLAGSMITH_ADMIN_TOKEN = 'test_prefix.test_secret';
+    process.env.FLAGSMITH_PROJECT_ID = '1';
+    process.env.FLAGSMITH_DEV_ENV_KEY = 'dev_key';
+    process.env.FLAGSMITH_EXPERIMENT_ID = '1';
+
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/exposures/')) {
+        return new Response(JSON.stringify({
+          exposures: {
+            payload: {
+              timeseries: { points: [{ new_identities: { control: 197, variant_interactive_runner: 203 } }] },
+            },
+          },
+        }), { status: 200 });
+      }
+      if (s.includes('/results/')) {
+        return new Response(JSON.stringify({
+          results: {
+            payload: {
+              metrics: [{
+                variants: {
+                  control: { n: 197, sum: 56 },
+                  variant_interactive_runner: { n: 203, sum: 101 },
+                },
+                inference: {
+                  variant_interactive_runner: { lift: 0.7503, ci_low: 0.292, ci_high: 1.2085, chance_to_win: 0.9993 },
+                },
+              }],
+            },
+          },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ id: 1, name: 'Quickstart Sandbox vs Static Docs' }), { status: 200 });
+    };
+
+    try {
+      const summary = await getExperimentSummary();
+      assert.equal(summary.source, 'live');
+      assert.equal(summary.metrics.source, 'live');
+      assert.equal(summary.metrics.winProbability, 0.9993);
+      assert.equal(summary.metrics.converged, true);
+      assert.ok(summary.metrics.credibleInterval.lower > 0);
+      assert.equal(summary.exposureBreakdown.total, 400);
+    } finally {
+      globalThis.fetch = origFetch;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

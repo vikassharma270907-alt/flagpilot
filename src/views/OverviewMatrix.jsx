@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   LayoutGrid,
   RefreshCw,
@@ -21,34 +21,60 @@ const STATUS_CONFIG = {
   healthy: { icon: CheckCircle, color: 'text-[#16A34A]', bg: 'bg-[#16A34A]/10' },
   orphan_in_code: { icon: AlertCircle, color: 'text-[#D97706]', bg: 'bg-[#D97706]/10' },
   stale_in_flagsmith: { icon: AlertCircle, color: 'text-[#D97706]', bg: 'bg-[#D97706]/10' },
-  env_drift: { icon: XCircle, color: 'text-[#DC2626]', bg: 'bg-[#DC2626]/10' },
-  missing_fallback: { icon: XCircle, color: 'text-[#DC2626]', bg: 'bg-[#DC2626]/10' },
+  env_drift: { icon: XCircle, color: 'text-[#F87171]', bg: 'bg-[#DC2626]/10' },
+  missing_fallback: { icon: XCircle, color: 'text-[#F87171]', bg: 'bg-[#DC2626]/10' },
 };
 
-export default function OverviewMatrix() {
+export default function OverviewMatrix({ health, connected }) {
   const [matrix, setMatrix] = useState(null);
+  const [matrixSource, setMatrixSource] = useState('live');
+  const [matrixNotice, setMatrixNotice] = useState(null);
   const [driftData, setDriftData] = useState(null);
+  const [driftSource, setDriftSource] = useState('live');
+  const [driftError, setDriftError] = useState(null);
   const [scanTarget, setScanTarget] = useState('src/');
   const [simResult, setSimResult] = useState(null);
+  const [simSource, setSimSource] = useState('live');
   const [simIdentifier, setSimIdentifier] = useState('dev-user-42');
   const [simTraits, setSimTraits] = useState('plan=pro,beta=true');
   const [simEnv, setSimEnv] = useState('dev');
   const [loading, setLoading] = useState({ matrix: false, drift: false, sim: false });
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadMatrix = useCallback(async () => {
     setLoading((l) => ({ ...l, matrix: true }));
+    setMatrixNotice(null);
     try {
       const data = await fetchFlagsMatrix();
+      if (!mountedRef.current) return;
       if (data.rows.length > 0) {
         setMatrix(data);
+        setMatrixSource('live');
+        setMatrixNotice(data.error || null);
         return;
       }
-    } catch {
-      // Fallback below
+      if (data.error) {
+        setMatrixNotice(data.error);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setMatrixNotice(err.message);
+      }
     } finally {
-      setLoading((l) => ({ ...l, matrix: false }));
+      if (mountedRef.current) {
+        setLoading((l) => ({ ...l, matrix: false }));
+      }
     }
 
+    if (!mountedRef.current) return;
+    setMatrixSource('preview');
     setMatrix(
       normalizeFlagsMatrix({
         dev: [
@@ -71,10 +97,19 @@ export default function OverviewMatrix() {
 
   const loadDrift = useCallback(async () => {
     setLoading((l) => ({ ...l, drift: true }));
+    setDriftError(null);
     try {
-      const data = await runDriftScan({ targetDir: scanTarget });
+      const data = await runDriftScan({ targetDir: scanTarget.trim() || 'src/' });
+      if (!mountedRef.current) return;
       setDriftData(data);
-    } catch {
+      setDriftSource('live');
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err.message?.includes('API 400')) {
+        setDriftError(err.message);
+        return;
+      }
+      setDriftSource('preview');
       setDriftData(
         normalizeDriftResults({
           results: [
@@ -82,25 +117,25 @@ export default function OverviewMatrix() {
               flagName: 'onboarding_experience_mode',
               status: 'healthy',
               file: 'src/views/ExperimentSandbox.jsx',
-              line: 98,
+              line: 39,
             },
             {
               flagName: 'ai_diff_preview',
               status: 'env_drift',
-              file: 'scripts/bootstrap.mjs',
-              line: 29,
+              file: 'src/views/ExperimentSandbox.jsx',
+              line: 40,
             },
             {
               flagName: 'checkout_instant_retry',
               status: 'healthy',
-              file: 'scripts/bootstrap.mjs',
-              line: 30,
+              file: 'src/views/ExperimentSandbox.jsx',
+              line: 42,
             },
             {
               flagName: 'rate_limiter_v2',
               status: 'env_drift',
-              file: 'scripts/bootstrap.mjs',
-              line: 31,
+              file: 'src/views/ExperimentSandbox.jsx',
+              line: 44,
             },
             {
               flagName: 'stale_legacy_banner',
@@ -112,7 +147,9 @@ export default function OverviewMatrix() {
         })
       );
     } finally {
-      setLoading((l) => ({ ...l, drift: false }));
+      if (mountedRef.current) {
+        setLoading((l) => ({ ...l, drift: false }));
+      }
     }
   }, [scanTarget]);
 
@@ -130,8 +167,12 @@ export default function OverviewMatrix() {
         traits: traitObj,
         envKey: simEnv,
       });
+      if (!mountedRef.current) return;
       setSimResult(data);
+      setSimSource('live');
     } catch {
+      if (!mountedRef.current) return;
+      setSimSource('preview');
       setSimResult({
         identifier: simIdentifier.trim() || 'dev-user-42',
         traits: traitObj,
@@ -147,7 +188,9 @@ export default function OverviewMatrix() {
         ],
       });
     } finally {
-      setLoading((l) => ({ ...l, sim: false }));
+      if (mountedRef.current) {
+        setLoading((l) => ({ ...l, sim: false }));
+      }
     }
   }, [simIdentifier, simTraits, simEnv]);
 
@@ -160,9 +203,20 @@ export default function OverviewMatrix() {
       {/* Dev vs Prod Flag Parity Matrix */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <LayoutGrid size={16} strokeWidth={1.5} className="text-[#94A3B8]" />
             <h2 className="text-sm font-medium text-[#CBD5E1]">Dev vs Prod flag parity</h2>
+            <span
+              className={`text-xs font-mono px-2 py-0.5 rounded ${
+                matrixSource === 'live' && connected && health?.status === 'ok'
+                  ? 'bg-[#16A34A]/10 text-[#16A34A]'
+                  : 'bg-[#D97706]/10 text-[#D97706]'
+              }`}
+            >
+              {matrixSource === 'live' && connected && health?.status === 'ok'
+                ? 'self-hosted live'
+                : 'preview fallback'}
+            </span>
           </div>
           <button
             type="button"
@@ -174,6 +228,12 @@ export default function OverviewMatrix() {
             {loading.matrix ? 'Refreshing...' : 'Refresh matrix'}
           </button>
         </div>
+
+        {matrixNotice && (
+          <div className="px-3 py-2 rounded-lg bg-[#D97706]/10 text-xs text-[#D97706]" role="status">
+            {matrixNotice}
+          </div>
+        )}
 
         {matrix && (
           <div className="card overflow-x-auto">
@@ -201,9 +261,10 @@ export default function OverviewMatrix() {
                           }`}
                         >
                           <span
-                            className={`w-1.5 h-1.5 rounded-full ${
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                               flag.dev.enabled ? 'bg-[#16A34A]' : 'bg-[#94A3B8]'
                             }`}
+                            aria-hidden="true"
                           />
                           {flag.dev.value ?? String(flag.dev.enabled)}
                         </span>
@@ -219,9 +280,10 @@ export default function OverviewMatrix() {
                           }`}
                         >
                           <span
-                            className={`w-1.5 h-1.5 rounded-full ${
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                               flag.prod.enabled ? 'bg-[#16A34A]' : 'bg-[#94A3B8]'
                             }`}
+                            aria-hidden="true"
                           />
                           {flag.prod.value ?? String(flag.prod.enabled)}
                         </span>
@@ -231,9 +293,19 @@ export default function OverviewMatrix() {
                     </td>
                     <td className="px-4 py-2.5 text-center">
                       {flag.parity ? (
-                        <CheckCircle size={14} strokeWidth={1.5} className="text-[#16A34A] mx-auto" />
+                        <CheckCircle
+                          size={14}
+                          strokeWidth={1.5}
+                          className="text-[#16A34A] mx-auto"
+                          aria-label="In parity"
+                        />
                       ) : (
-                        <AlertCircle size={14} strokeWidth={1.5} className="text-[#D97706] mx-auto" />
+                        <AlertCircle
+                          size={14}
+                          strokeWidth={1.5}
+                          className="text-[#D97706] mx-auto"
+                          aria-label="Environment drift"
+                        />
                       )}
                     </td>
                   </tr>
@@ -247,11 +319,22 @@ export default function OverviewMatrix() {
       {/* Code-to-Flagsmith Drift Scanner */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <FileCode size={16} strokeWidth={1.5} className="text-[#94A3B8]" />
             <h2 className="text-sm font-medium text-[#CBD5E1]">
               Code-to-Flagsmith drift scanner
             </h2>
+            {driftData && (
+              <span
+                className={`text-xs font-mono px-2 py-0.5 rounded ${
+                  driftSource === 'live'
+                    ? 'bg-[#16A34A]/10 text-[#16A34A]'
+                    : 'bg-[#D97706]/10 text-[#D97706]'
+                }`}
+              >
+                {driftSource === 'live' ? 'AST scan live' : 'preview fallback'}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -273,6 +356,12 @@ export default function OverviewMatrix() {
             </button>
           </div>
         </div>
+
+        {driftError && (
+          <div className="px-3 py-2 rounded-lg bg-[#DC2626]/10 text-xs text-[#F87171]" role="alert">
+            {driftError}
+          </div>
+        )}
 
         {driftData && (
           <div className="space-y-3">
@@ -332,14 +421,14 @@ export default function OverviewMatrix() {
 
       {/* Identity & Trait Evaluation Simulator */}
       <section className="space-y-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <User size={16} strokeWidth={1.5} className="text-[#94A3B8]" />
           <h2 className="text-sm font-medium text-[#CBD5E1]">
             Identity and trait evaluation simulator
           </h2>
         </div>
 
-        <div className="card p-5 space-y-4">
+        <div className="card p-4 sm:p-5 space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
               <label htmlFor="sim-identity" className="block text-xs text-[#94A3B8] mb-1">
@@ -395,25 +484,31 @@ export default function OverviewMatrix() {
 
           {simResult && (
             <div className="space-y-2 pt-1">
-              <div className="text-xs text-[#94A3B8]">
-                Evaluated flags for{' '}
-                <span className="font-mono text-[#F8FAFC]">{simResult.identifier}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#94A3B8]">
+                <span>
+                  Evaluated flags for{' '}
+                  <span className="font-mono text-[#F8FAFC]">{simResult.identifier}</span>
+                </span>
+                <span className="font-mono text-[#CBD5E1]">
+                  {simSource === 'live' ? 'Self-hosted Flagsmith SDK API' : 'Offline preview'}
+                </span>
               </div>
               <div className="space-y-1.5">
                 {(simResult.flags || []).map((ev, i) => (
                   <div
                     key={`${ev.name}-${i}`}
-                    className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#1A1E2F] border border-[rgba(148,163,184,0.14)] text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#1A1E2F] border border-[rgba(148,163,184,0.14)] text-xs"
                   >
-                    <span className="font-mono text-[#F8FAFC]">{ev.name}</span>
+                    <span className="font-mono text-[#F8FAFC] break-all">{ev.name}</span>
                     <div className="flex items-center gap-3 font-mono tabular-nums">
                       <span className="text-[#CBD5E1]">
                         {ev.value ?? String(ev.enabled)}
                       </span>
                       <span
-                        className={`w-1.5 h-1.5 rounded-full ${
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                           ev.enabled ? 'bg-[#16A34A]' : 'bg-[#94A3B8]'
                         }`}
+                        aria-hidden="true"
                       />
                     </div>
                   </div>

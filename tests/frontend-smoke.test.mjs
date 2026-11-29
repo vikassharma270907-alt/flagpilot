@@ -113,6 +113,8 @@ describe('src/api.js Bayesian math & payload normalizers', async () => {
     const normalized = api.normalizeExperimentMetrics({
       phase: 'converged',
       source: 'simulated_preview',
+      warehouseRefreshing: true,
+      note: 'Warehouse refreshing',
       winProbability: 0.992,
       credibleInterval: { lower: 0.08, upper: 0.26 },
       control: { n: 200, conversions: 62, successes: 62, rate: 0.31, ci: { lower: 0.24, upper: 0.38 } },
@@ -123,6 +125,8 @@ describe('src/api.js Bayesian math & payload normalizers', async () => {
     assert.equal(normalized.crossesZero, false);
     assert.equal(normalized.readyToGraduate, true);
     assert.equal(normalized.winProbability, 0.992);
+    assert.equal(normalized.warehouseRefreshing, true);
+    assert.equal(normalized.note, 'Warehouse refreshing');
   });
 
   it('normalizeSkillAudit aggregates token_audit.py array payloads', () => {
@@ -172,6 +176,38 @@ describe('Flagsmith SDK wiring & anti-slop craft checks', () => {
     );
     assert.ok(sandbox.includes('control_static_docs'));
     assert.ok(sandbox.includes('variant_interactive_runner'));
+  });
+
+  it('evaluates all 4 active flags via Flagsmith SDK with fallbacks detected by drift-scanner', async () => {
+    const { scanDirectory } = await import('../server/drift-scanner.mjs');
+    const refs = await scanDirectory('src/', ROOT);
+    const detectedNames = new Set(refs.map((r) => r.flagName));
+
+    for (const activeFlag of [
+      'onboarding_experience_mode',
+      'ai_diff_preview',
+      'checkout_instant_retry',
+      'rate_limiter_v2',
+    ]) {
+      assert.ok(detectedNames.has(activeFlag), `drift-scanner must detect ${activeFlag} in src/`);
+      const flagRefs = refs.filter((r) => r.flagName === activeFlag);
+      assert.ok(
+        flagRefs.every((r) => r.hasFallback === true),
+        `all references to ${activeFlag} must include safe fallbacks`
+      );
+    }
+
+    assert.ok(!detectedNames.has('stale_legacy_banner'), 'stale_legacy_banner must remain unreferenced in src/');
+  });
+
+  it('includes warehouse-refreshing banner in BayesianChart and duplicate-trigger guards in ApprovalConsole', () => {
+    const chart = fs.readFileSync(path.join(ROOT, 'src/components/BayesianChart.jsx'), 'utf-8');
+    assert.ok(chart.includes("source === 'live'"), 'BayesianChart must distinguish live vs preview source');
+    assert.ok(chart.includes('warehouseRefreshing'), 'BayesianChart must surface warehouseRefreshing state');
+
+    const consoleFile = fs.readFileSync(path.join(ROOT, 'src/views/ApprovalConsole.jsx'), 'utf-8');
+    assert.ok(consoleFile.includes('processedPrefillRef'), 'ApprovalConsole must guard duplicate prefill effects');
+    assert.ok(consoleFile.includes('decidingId'), 'ApprovalConsole must guard duplicate decision clicks');
   });
 
   it('contains zero AI slop tells across src/ files', () => {

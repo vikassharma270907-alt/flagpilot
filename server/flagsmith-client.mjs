@@ -14,8 +14,8 @@ const execFileAsync = promisify(execFile);
 // ── Dynamic environment config (zero hardcoded secrets) ──
 export function getConfig() {
   return {
-    flagsmithUrl: (process.env.FLAGSMITH_URL || 'http://localhost:8200').replace(/\/+$/, ''),
-    adminToken: process.env.FLAGSMITH_ADMIN_TOKEN || '',
+    flagsmithUrl: (process.env.FLAGSMITH_URL || process.env.FLAGSMITH_API_URL || 'http://localhost:8200').replace(/\/+$/, ''),
+    adminToken: process.env.FLAGSMITH_ADMIN_TOKEN || process.env.FLAGSMITH_API_KEY || process.env.FLAGSMITH_TOKEN || '',
     projectId: process.env.FLAGSMITH_PROJECT_ID || '',
     devEnvKey: process.env.FLAGSMITH_DEV_ENV_KEY || '',
     prodEnvKey: process.env.FLAGSMITH_PROD_ENV_KEY || '',
@@ -41,6 +41,60 @@ export function resolveFlagsmithCli() {
   return null;
 }
 
+export function buildAuthHeader(token) {
+  const trimmed = String(token || '').trim();
+  if (!trimmed) return '';
+  if (/^(Token|Api-Key|Bearer)\s+/i.test(trimmed)) return trimmed;
+  return /^[0-9a-fA-F]{40}$/.test(trimmed) ? `Token ${trimmed}` : `Api-Key ${trimmed}`;
+}
+
+export function getHostScopedApiKeyEnvName(flagsmithUrl) {
+  try {
+    const parsed = new URL(flagsmithUrl || 'http://localhost:8200');
+    if (!parsed.host || parsed.host === 'api.flagsmith.com') {
+      return 'FLAGSMITH_API_KEY';
+    }
+    const slug = parsed.host.replace(/-/g, '__').replace(/[.:]/g, '_');
+    return `FLAGSMITH_API_KEY_${slug}`;
+  } catch {
+    return 'FLAGSMITH_API_KEY_localhost_8200';
+  }
+}
+
+export function buildCliEnv(cfg = getConfig(), baseEnv = process.env, overrideEnv = {}) {
+  const apiUrl = (cfg.flagsmithUrl || 'http://localhost:8200').replace(/\/+$/, '');
+  const token = String(cfg.adminToken || '').trim();
+  const isHexUserToken = /^[0-9a-fA-F]{40}$/.test(token);
+  const hostScopedVar = getHostScopedApiKeyEnvName(apiUrl);
+  const isCustomHost = hostScopedVar !== 'FLAGSMITH_API_KEY';
+
+  const nextEnv = {
+    ...baseEnv,
+    FLAGSMITH_API_URL: apiUrl,
+    // Flagsmith CLI v2 appends /api/v1 itself — pass base URL without /api/v1
+    FLAGSMITH_SDK_API_URL: apiUrl,
+    ...(cfg.projectId ? { FLAGSMITH_PROJECT: String(cfg.projectId) } : {}),
+  };
+
+  if (token) {
+    nextEnv.FLAGSMITH_TOKEN = token;
+    if (isCustomHost && isHexUserToken) {
+      nextEnv[hostScopedVar.replace(/^FLAGSMITH_API_KEY_/, 'FLAGSMITH_ACCESS_TOKEN_')] = token;
+      delete nextEnv.FLAGSMITH_API_KEY;
+    } else {
+      nextEnv.FLAGSMITH_API_KEY = token;
+      if (isCustomHost) {
+        nextEnv[hostScopedVar] = token;
+      }
+    }
+  }
+
+  return {
+    ...nextEnv,
+    ...overrideEnv,
+  };
+}
+
 // ── Safe CLI exec (NEVER shell=true) ─────────────────────
 export async function runCli(args, options = {}) {
   const cliBin = resolveFlagsmithCli();
@@ -48,12 +102,7 @@ export async function runCli(args, options = {}) {
     throw new Error('Flagsmith CLI not found. Set FLAGSMITH_CLI_PATH or install flagsmith CLI.');
   }
   const cfg = getConfig();
-  const env = {
-    ...process.env,
-    FLAGSMITH_API_URL: cfg.flagsmithUrl,
-    ...(cfg.adminToken ? { FLAGSMITH_TOKEN: cfg.adminToken } : {}),
-    ...options.env,
-  };
+  const env = buildCliEnv(cfg, process.env, options.env);
   const { stdout } = await execFileAsync(cliBin, args, {
     timeout: 15000,
     maxBuffer: 2 * 1024 * 1024,
@@ -80,7 +129,7 @@ async function adminRequest(method, endpoint, body) {
   const res = await fetch(url, {
     method,
     headers: {
-      'Authorization': `Token ${cfg.adminToken}`,
+      'Authorization': buildAuthHeader(cfg.adminToken),
       'Content-Type': 'application/json',
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -89,6 +138,10 @@ async function adminRequest(method, endpoint, body) {
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`Flagsmith API ${res.status}: ${text}`);
+  }
+  const contentType = res.headers?.get?.('content-type') || '';
+  if (contentType.includes('text/html') || text.trimStart().startsWith('<')) {
+    throw new Error(`Flagsmith API returned HTML instead of JSON for ${cleanEndpoint}`);
   }
   return text ? JSON.parse(text) : {};
 }
@@ -421,18 +474,50 @@ export async function evaluateIdentity(identifier, traits = {}, envKey = 'dev') 
   };
 }
 
-function parseExperimentResultsPayload(resultsPayload) {
+export function parseExperimentResultsPayload(resultsPayload) {
   if (!resultsPayload) return null;
 
+  // Format 1: Flagsmith v2.295.2 { results: { payload: { metrics: [ { variants, inference } ] } } }
+  const v2Payload = resultsPayload.results?.payload || resultsPayload.payload || resultsPayload;
+  const metricsList = Array.isArray(v2Payload?.metrics) ? v2Payload.metrics : [];
+  const firstMetric = metricsList.find(
+    (m) => m?.variants && typeof m.variants === 'object' && !Array.isArray(m.variants) && Object.keys(m.variants).length >= 2
+  );
+  if (firstMetric) {
+    const entries = Object.entries(firstMetric.variants);
+    const ctrlEntry = entries.find(([k]) => k.toLowerCase().includes('control')) || entries[0];
+    const varEntry = entries.find(([k]) => k !== ctrlEntry[0]) || entries[1];
+    const [varKey, varStats] = varEntry;
+    const [, ctrlStats] = ctrlEntry;
+    const controlTotal = Number(ctrlStats?.n ?? ctrlStats?.total ?? ctrlStats?.samples ?? 0);
+    const variantTotal = Number(varStats?.n ?? varStats?.total ?? varStats?.samples ?? 0);
+    if (controlTotal > 0 || variantTotal > 0) {
+      const inferenceEntry = firstMetric.inference?.[varKey] || null;
+      return {
+        controlKey: ctrlEntry[0],
+        variantKey: varKey,
+        controlConversions: Number(ctrlStats?.sum ?? ctrlStats?.conversions ?? 0),
+        controlTotal,
+        variantConversions: Number(varStats?.sum ?? varStats?.conversions ?? 0),
+        variantTotal,
+        inference: inferenceEntry,
+        isFinal: Boolean(resultsPayload.results?.is_final ?? resultsPayload.is_final),
+      };
+    }
+  }
+
+  // Format 2: Simplified { control: { conversions, total }, variant: { conversions, total } }
   if (resultsPayload.control && resultsPayload.variant) {
     return {
       controlConversions: resultsPayload.control.conversions ?? 0,
       controlTotal: resultsPayload.control.total ?? resultsPayload.control.samples ?? 0,
       variantConversions: resultsPayload.variant.conversions ?? 0,
       variantTotal: resultsPayload.variant.total ?? resultsPayload.variant.samples ?? 0,
+      inference: null,
     };
   }
 
+  // Format 3: Array [{ variant / value, conversions, exposures / samples }]
   const list = Array.isArray(resultsPayload)
     ? resultsPayload
     : resultsPayload.results || resultsPayload.variants || null;
@@ -444,9 +529,34 @@ function parseExperimentResultsPayload(resultsPayload) {
       controlTotal: ctrl.exposures ?? ctrl.total ?? ctrl.samples ?? 0,
       variantConversions: vari.conversions ?? vari.metric_value ?? 0,
       variantTotal: vari.exposures ?? vari.total ?? vari.samples ?? 0,
+      inference: null,
     };
   }
   return null;
+}
+
+export function parseExperimentExposuresPayload(exposuresPayload) {
+  if (!exposuresPayload) return { total: 0, byVariant: {} };
+  const inner = exposuresPayload.exposures?.payload || exposuresPayload.payload || exposuresPayload;
+  const points = inner?.timeseries?.points;
+  if (Array.isArray(points)) {
+    const byVariant = {};
+    let total = 0;
+    for (const pt of points) {
+      const counts = pt?.new_identities || {};
+      for (const [k, v] of Object.entries(counts)) {
+        const num = Number(v) || 0;
+        byVariant[k] = (byVariant[k] || 0) + num;
+        total += num;
+      }
+    }
+    return { total, byVariant };
+  }
+  const rows = exposuresPayload.results || exposuresPayload;
+  if (Array.isArray(rows)) {
+    return { total: rows.length, byVariant: {} };
+  }
+  return { total: 0, byVariant: {} };
 }
 
 export async function getExperimentSummary() {
@@ -463,9 +573,11 @@ export async function getExperimentSummary() {
   try {
     let experiment = null;
     try {
-      experiment = await apiGet(`projects/${cfg.projectId}/experiments/${cfg.experimentId}/`);
-    } catch {
       experiment = await apiGet(`environments/${cfg.devEnvKey}/experiments/${cfg.experimentId}/`);
+    } catch {
+      if (cfg.projectId) {
+        experiment = await apiGet(`projects/${cfg.projectId}/experiments/${cfg.experimentId}/`);
+      }
     }
 
     let resultsPayload = null;
@@ -488,20 +600,32 @@ export async function getExperimentSummary() {
       }
     }
 
+    const exposureBreakdown = parseExperimentExposuresPayload(exposures);
     const parsed = parseExperimentResultsPayload(resultsPayload);
     if (parsed && parsed.controlTotal > 0 && parsed.variantTotal > 0) {
       const bayesian = computeBayesianPosterior(parsed);
+      const liveWinProb = typeof parsed.inference?.chance_to_win === 'number'
+        ? Number(parsed.inference.chance_to_win.toFixed(4))
+        : bayesian.winProbability;
+      const metrics = {
+        ...bayesian,
+        winProbability: liveWinProb,
+        winProb: liveWinProb,
+        converged: liveWinProb >= 0.95 && bayesian.credibleInterval.lower > 0,
+        ...(parsed.inference ? { flagsmithInference: parsed.inference } : {}),
+        source: 'live',
+      };
       return {
         experiment,
         exposures,
+        exposureBreakdown,
         results: resultsPayload,
-        metrics: { ...bayesian, source: 'live' },
+        metrics,
         source: 'live',
       };
     }
 
-    const expCounts = exposures?.results || exposures || [];
-    const totalExposures = Array.isArray(expCounts) ? expCounts.length : 0;
+    const totalExposures = exposureBreakdown.total;
     const localFallback = totalExposures > 0
       ? computeBayesianPosterior({
         controlConversions: Math.round(totalExposures * 0.5 * 0.31),
@@ -523,6 +647,7 @@ export async function getExperimentSummary() {
     return {
       experiment,
       exposures,
+      exposureBreakdown,
       metrics: {
         ...localFallback,
         source: 'simulated_preview',
@@ -583,6 +708,100 @@ export async function toggleFlag(envKey, featureNameOrId, enabled) {
   });
 }
 
+export function buildRolloutCliArgs({
+  featureName = 'onboarding_experience_mode',
+  winningVariant = 'variant_interactive_runner',
+  targetEnvKey,
+  flagsmithUrl,
+  variants = [],
+}) {
+  const args = [
+    'flag',
+    'update',
+    featureName,
+    '--enable',
+    '--value',
+    winningVariant,
+  ];
+
+  // Only reference keyed MV options that actually exist on the feature;
+  // control_static_docs is the environment default and has no MV option key.
+  if (Array.isArray(variants) && variants.length > 0) {
+    for (const v of variants) {
+      const key = v.key || v.string_value || v.value;
+      if (!key) continue;
+      const matchesWinner =
+        v.key === winningVariant ||
+        v.string_value === winningVariant ||
+        v.unicode_value === winningVariant ||
+        v.value === winningVariant;
+      args.push('--weight', `${key}=${matchesWinner ? 100 : 0}`);
+    }
+  }
+
+  args.push(
+    '-e',
+    targetEnvKey,
+    '--api-url',
+    flagsmithUrl,
+    '--no-input',
+    '--yes'
+  );
+  return args;
+}
+
+export function buildRolloutPatchPayload({ featureObj, targetState, winningVariant = 'variant_interactive_runner' }) {
+  const options = featureObj?.multivariate_options || [];
+  const stateMvValues = targetState?.multivariate_feature_state_values || [];
+
+  let mvValues = [];
+  if (stateMvValues.length > 0) {
+    mvValues = stateMvValues.map((mv) => {
+      const option = options.find((o) => o.id === mv.multivariate_feature_option);
+      const candidates = [option?.key, option?.string_value, option?.unicode_value].filter(Boolean);
+      const isWinner = candidates.includes(winningVariant);
+      return {
+        ...mv,
+        percentage_allocation: isWinner ? 100 : 0,
+      };
+    });
+  } else if (options.length > 0) {
+    mvValues = options.map((option) => {
+      const candidates = [option?.key, option?.string_value, option?.unicode_value].filter(Boolean);
+      const isWinner = candidates.includes(winningVariant);
+      return {
+        multivariate_feature_option: option.id,
+        percentage_allocation: isWinner ? 100 : 0,
+      };
+    });
+  }
+
+  return {
+    enabled: true,
+    feature_state_value: winningVariant,
+    ...(mvValues.length > 0 ? { multivariate_feature_state_values: mvValues } : {}),
+  };
+}
+
+async function stopExperimentBestEffort(cfg, expId) {
+  if (!expId || expId === '0') return;
+  if (cfg.devEnvKey) {
+    try {
+      await apiPost(`environments/${cfg.devEnvKey}/experiments/${expId}/stop/`, {});
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  if (cfg.projectId) {
+    try {
+      await apiPost(`projects/${cfg.projectId}/experiments/${expId}/stop/`, {});
+    } catch {
+      // Ignore if already stopped or endpoint unavailable
+    }
+  }
+}
+
 export async function rolloutExperiment(experimentId, rolloutPayload = {}) {
   const cfg = getConfig();
   const expId = experimentId || cfg.experimentId;
@@ -590,32 +809,51 @@ export async function rolloutExperiment(experimentId, rolloutPayload = {}) {
   const featureName = rolloutPayload.featureName || 'onboarding_experience_mode';
   const winningVariant = rolloutPayload.winningVariant || 'variant_interactive_runner';
 
+  if (!targetEnvKey || !cfg.adminToken) {
+    throw new Error('Flagsmith environment key or admin token not configured for rollout');
+  }
+
   const cliBin = resolveFlagsmithCli();
-  if (cliBin && targetEnvKey && cfg.adminToken) {
+  if (cliBin && rolloutPayload.useCli !== false) {
     try {
-      const args = [
-        'flag',
-        'update',
+      let variants = Array.isArray(rolloutPayload.variants) ? rolloutPayload.variants : [];
+      if (variants.length === 0) {
+        try {
+          const flagInfo = await runCliJson([
+            'flag',
+            'get',
+            featureName,
+            '--json',
+            '-e',
+            targetEnvKey,
+            '--api-url',
+            cfg.flagsmithUrl,
+            '--no-input',
+          ]);
+          if (Array.isArray(flagInfo?.variants)) {
+            variants = flagInfo.variants;
+          }
+        } catch {
+          // If flag get fails, fall back safely without invalid MV weight keys
+          if (featureName === 'onboarding_experience_mode') {
+            variants = [{ key: 'variant_interactive_runner', value: 'variant_interactive_runner' }];
+          }
+        }
+      }
+
+      const args = buildRolloutCliArgs({
         featureName,
-        '--enable',
-        '--value',
         winningVariant,
-        '-e',
         targetEnvKey,
-        '--api-url',
-        cfg.flagsmithUrl,
-        '--no-input',
-        '--yes',
-      ];
+        flagsmithUrl: cfg.flagsmithUrl,
+        variants,
+      });
       const out = await runCli(args);
+      await stopExperimentBestEffort(cfg, expId);
       return { ok: true, method: 'cli', experimentId: expId, featureName, winningVariant, output: out };
     } catch {
       // Fall back to REST API
     }
-  }
-
-  if (!targetEnvKey || !cfg.adminToken) {
-    throw new Error('Flagsmith environment key or admin token not configured for rollout');
   }
 
   const requests = [apiGet(`environments/${targetEnvKey}/featurestates/`)];
@@ -637,30 +875,10 @@ export async function rolloutExperiment(experimentId, rolloutPayload = {}) {
     throw new Error(`Feature state for "${featureName}" not found`);
   }
 
-  const mvValues = (targetState.multivariate_feature_state_values || []).map((mv) => {
-    const option = (featureObj?.multivariate_options || []).find((o) => o.id === mv.multivariate_feature_option);
-    const val = option?.string_value || option?.unicode_value || '';
-    return {
-      ...mv,
-      percentage_allocation: val === winningVariant ? 100 : 0,
-    };
-  });
-
-  const patchPayload = {
-    enabled: true,
-    feature_state_value: winningVariant,
-    ...(mvValues.length > 0 ? { multivariate_feature_state_values: mvValues } : {}),
-  };
-
+  const patchPayload = buildRolloutPatchPayload({ featureObj, targetState, winningVariant });
   const updated = await apiPatch(`environments/${targetEnvKey}/featurestates/${targetState.id}/`, patchPayload);
 
-  if (expId && expId !== '0' && cfg.projectId) {
-    try {
-      await apiPost(`projects/${cfg.projectId}/experiments/${expId}/stop/`, {});
-    } catch {
-      // Ignore if already stopped or endpoint unavailable
-    }
-  }
+  await stopExperimentBestEffort(cfg, expId);
 
   return { ok: true, method: 'rest', experimentId: expId, featureName, winningVariant, updated };
 }

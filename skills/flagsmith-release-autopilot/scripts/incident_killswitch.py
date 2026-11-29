@@ -20,9 +20,18 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import flagsmith_cli_json, resolve_flagsmith_cli, run_cli, run_cli_safe
+from common import (
+    eprint,
+    flagsmith_cli_json,
+    resolve_api_url,
+    resolve_flagsmith_cli,
+    resolve_git_cli,
+    run_cli,
+    run_cli_safe,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -63,7 +72,7 @@ FIXTURE_CODE_REFS = [
 ]
 
 
-def find_matching_flag(query: str, flags: list[dict]) -> dict | None:
+def find_matching_flag(query: str, flags: list[dict]) -> Optional[dict]:
     """Match an error keyword/trace to the closest Flagsmith flag name."""
     normalized = re.sub(r"[^a-z0-9]+", "_", query.lower()).strip("_")
     for flag in flags:
@@ -87,11 +96,15 @@ def find_matching_flag(query: str, flags: list[dict]) -> dict | None:
 
 
 def get_live_flags(env_key: str) -> list[dict]:
-    return flagsmith_cli_json(
+    if not env_key:
+        eprint("FLAGSMITH_DEV_ENV_KEY or --env-key is required in --live mode.")
+        sys.exit(1)
+    data = flagsmith_cli_json(
         ["flag", "list"],
-        jq_filter="[.[] | {name: .feature.name, enabled: .enabled}]",
+        jq_filter="[.[]? | {name: (.feature.name? // .feature), enabled: .enabled}]",
         env_key=env_key or None,
     )
+    return [item for item in data if isinstance(item, dict) and item.get("name")] if isinstance(data, list) else []
 
 
 def get_fixture_blast_radius(flag_name: str) -> dict:
@@ -109,34 +122,69 @@ def get_fixture_blast_radius(flag_name: str) -> dict:
     }
 
 
-def get_live_blast_radius(flag_name: str, env_key: str) -> dict:
-    """Inspect segment and identity overrides via Flagsmith CLI v2 --json --jq."""
-    segments = flagsmith_cli_json(
-        ["flag", "list", "--feature", flag_name],
-        jq_filter="[.[] | {segment: (.feature_segment // .segment), enabled: .enabled}]",
-        env_key=env_key or None,
-    )
-    identities = flagsmith_cli_json(
-        ["flag", "list", "--feature", flag_name, "--identities"],
-        jq_filter="length",
-        env_key=env_key or None,
-    )
+def _normalize_blast_radius(
+    flag_name: str,
+    env_key: str,
+    segments: object,
+    identities: object,
+    currently_enabled: bool = True,
+) -> dict:
+    seg_list = [s for s in segments if isinstance(s, dict)] if isinstance(segments, list) else []
+    if isinstance(identities, int) and not isinstance(identities, bool):
+        id_count = identities
+    elif isinstance(identities, list):
+        id_count = len(identities)
+    else:
+        id_count = 0
     return {
         "flag": flag_name,
-        "enabled": True,
+        "enabled": bool(currently_enabled),
         "environment": env_key or "default",
-        "segments_affected": segments if isinstance(segments, list) else [],
-        "identity_count": int(identities) if isinstance(identities, int) else 0,
+        "segments_affected": seg_list,
+        "identity_count": id_count,
     }
+
+
+def get_live_blast_radius(flag_name: str, env_key: str, currently_enabled: bool = True) -> dict:
+    """Inspect segment and identity overrides via Flagsmith CLI v2 --json --jq."""
+    try:
+        segments = flagsmith_cli_json(
+            ["flag", "list", "--feature", flag_name],
+            jq_filter="[.[]? | {segment: (.segment.name? // .feature_segment.segment.name? // .feature_segment // .segment), enabled: .enabled}]",
+            env_key=env_key or None,
+        )
+    except Exception:
+        segments = []
+
+    try:
+        identities = flagsmith_cli_json(
+            ["flag", "list", "--feature", flag_name, "--identities"],
+            jq_filter="if . == null then 0 else ([.[]?] | length) end",
+            env_key=env_key or None,
+        )
+    except Exception:
+        identities = 0
+
+    return _normalize_blast_radius(
+        flag_name,
+        env_key,
+        segments,
+        identities,
+        currently_enabled=currently_enabled,
+    )
 
 
 def get_git_log(query: str, flag_name: str, use_fixture: bool) -> str:
     if use_fixture:
         return FIXTURE_GIT_LOG
+    try:
+        git_bin = resolve_git_cli()
+    except FileNotFoundError:
+        return ""
     tokens = [t for t in re.split(r"[^A-Za-z0-9_]+", query) if len(t) >= 3]
     grep_term = flag_name if flag_name else (tokens[0] if tokens else query)
     rc, stdout, _ = run_cli_safe(
-        ["git", "log", "--oneline", "--since=30.days", f"--grep={grep_term}", "-n", "15"],
+        [git_bin, "log", "--oneline", "--since=30.days", f"--grep={grep_term}", "-n", "15"],
         timeout=15,
     )
     return stdout.strip() if rc == 0 else ""
@@ -145,8 +193,12 @@ def get_git_log(query: str, flag_name: str, use_fixture: bool) -> str:
 def get_code_references(flag_name: str, use_fixture: bool) -> list[dict]:
     if use_fixture:
         return FIXTURE_CODE_REFS
+    try:
+        git_bin = resolve_git_cli()
+    except FileNotFoundError:
+        return []
     refs = []
-    rc, stdout, _ = run_cli_safe(["git", "grep", "-n", flag_name], timeout=15)
+    rc, stdout, _ = run_cli_safe([git_bin, "grep", "-n", flag_name, "--", ".", ":(exclude).agents"], timeout=15)
     if rc == 0 and stdout.strip():
         for line in stdout.strip().splitlines()[:25]:
             parts = line.split(":", 2)
@@ -172,7 +224,11 @@ def analyze_incident(query: str, use_fixture: bool, approve: bool = False, env_k
         }
 
     flag_name = matched["name"]
-    blast = get_fixture_blast_radius(flag_name) if use_fixture else get_live_blast_radius(flag_name, env_key)
+    blast = (
+        get_fixture_blast_radius(flag_name)
+        if use_fixture
+        else get_live_blast_radius(flag_name, env_key, currently_enabled=bool(matched.get("enabled", True)))
+    )
     git_log = get_git_log(query, flag_name, use_fixture)
     code_refs = get_code_references(flag_name, use_fixture)
     env_display = env_key or "<ENV_KEY>"
@@ -216,7 +272,7 @@ def analyze_incident(query: str, use_fixture: bool, approve: bool = False, env_k
     else:
         cli = resolve_flagsmith_cli()
         cmd = [cli, "flag", "disable", flag_name, "-e", env_key, "--no-input", "--yes"]
-        api_url = os.environ.get("FLAGSMITH_API_URL") or os.environ.get("FLAGSMITH_URL")
+        api_url = resolve_api_url()
         if api_url:
             cmd.extend(["--api-url", api_url])
         run_cli(cmd, timeout=15)
@@ -232,13 +288,14 @@ def main() -> None:
     mode.add_argument("--fixture", action="store_true", help="Use fixture dataset")
     mode.add_argument("--live", action="store_true", help="Use live Flagsmith CLI v2")
     parser.add_argument("--query", required=True, help="Error trace or keyword")
-    parser.add_argument("--env-key", default=os.environ.get("FLAGSMITH_DEV_ENV_KEY", ""))
+    parser.add_argument("--env-key", default="")
     parser.add_argument("--approve", action="store_true", help="Approve and execute flag disable")
     parser.add_argument("--json", action="store_true", dest="output_json", help="Output JSON")
     args = parser.parse_args()
 
+    effective_env_key = args.env_key or ("" if args.fixture else os.environ.get("FLAGSMITH_DEV_ENV_KEY", ""))
     result = analyze_incident(
-        args.query, use_fixture=args.fixture, approve=args.approve, env_key=args.env_key
+        args.query, use_fixture=args.fixture, approve=args.approve, env_key=effective_env_key
     )
 
     if args.output_json:

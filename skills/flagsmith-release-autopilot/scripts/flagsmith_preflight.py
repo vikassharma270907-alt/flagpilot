@@ -19,7 +19,7 @@ import os
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import flagsmith_cli_json, run_cli_safe
+from common import eprint, flagsmith_cli_json, resolve_git_cli, run_cli_safe
 
 
 FIXTURE_DEV_FLAGS = [
@@ -50,26 +50,43 @@ FIXTURE_CODE_REFS = {
 def get_live_flags(env: str) -> list[dict]:
     env_key_var = "FLAGSMITH_DEV_ENV_KEY" if env == "dev" else "FLAGSMITH_PROD_ENV_KEY"
     env_key = os.environ.get(env_key_var, "")
-    return flagsmith_cli_json(
+    if not env_key:
+        eprint(f"{env_key_var} is required in --live mode.")
+        sys.exit(1)
+    data = flagsmith_cli_json(
         ["flag", "list"],
-        jq_filter="[.[] | {name: .feature.name, enabled: .enabled}]",
-        env_key=env_key or None,
+        jq_filter="[.[]? | {name: (.feature.name? // .feature), enabled: .enabled}]",
+        env_key=env_key,
     )
+    return [item for item in data if isinstance(item, dict) and item.get("name")] if isinstance(data, list) else []
 
 
 def grep_code_references(flag_names: list[str], search_dir: str = "src") -> dict:
-    refs = {}
+    refs: dict[str, list[str]] = {}
+    try:
+        git_bin = resolve_git_cli()
+    except FileNotFoundError:
+        return {name: [] for name in flag_names}
+
     for name in flag_names:
-        rc, stdout, _ = run_cli_safe(["git", "grep", "-n", name, "--", search_dir], timeout=15)
-        refs[name] = [l.strip() for l in stdout.strip().splitlines() if l.strip()] if rc == 0 and stdout.strip() else []
+        rc, stdout, _ = run_cli_safe([git_bin, "grep", "-n", name, "--", search_dir], timeout=15)
+        refs[name] = [line.strip() for line in stdout.strip().splitlines() if line.strip()] if rc == 0 and stdout.strip() else []
     return refs
 
 
 def check_git_status() -> dict:
-    rc, stdout, _ = run_cli_safe(["git", "status", "--porcelain"], timeout=15)
+    try:
+        git_bin = resolve_git_cli()
+    except FileNotFoundError as exc:
+        return {"clean": False, "dirty_files": [], "error": str(exc)}
+
+    rc, stdout, stderr = run_cli_safe(
+        [git_bin, "status", "--porcelain", "--", ".", ":(exclude).agents"],
+        timeout=15,
+    )
     if rc != 0:
-        return {"clean": False, "dirty_files": []}
-    dirty = [l.strip() for l in stdout.strip().splitlines() if l.strip()]
+        return {"clean": False, "dirty_files": [], "error": stderr.strip()}
+    dirty = [line.strip() for line in stdout.strip().splitlines() if line.strip()]
     return {"clean": len(dirty) == 0, "dirty_files": dirty}
 
 

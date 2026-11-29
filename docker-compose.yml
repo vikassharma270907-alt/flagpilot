@@ -4,9 +4,9 @@ services:
   postgres:
     image: postgres:15.5-alpine
     environment:
-      POSTGRES_DB: flagsmith
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
+      POSTGRES_DB: ${POSTGRES_DB:-flagsmith}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flagpilot-local-pg}
     volumes:
       - flagpilot-pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -17,32 +17,33 @@ services:
     restart: unless-stopped
 
   migrate-db:
-    image: docker.flagsmith.com/flagsmith/flagsmith:latest
+    # Verified locally against Flagsmith v2.295.2; override FLAGSMITH_IMAGE to pin tag/digest
+    image: ${FLAGSMITH_IMAGE:-docker.flagsmith.com/flagsmith/flagsmith:latest}
     command: ["migrate"]
     depends_on:
       postgres:
         condition: service_healthy
     environment: &flagsmith-env
-      DATABASE_URL: postgresql://postgres:password@postgres:5432/flagsmith
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-flagpilot-local-pg}@postgres:5432/${POSTGRES_DB:-flagsmith}
       USE_POSTGRES_FOR_ANALYTICS: 'true'
       EXPERIMENTATION_ENABLED: 'true'
       TASK_RUN_METHOD: TASK_PROCESSOR
-      ENVIRONMENT: production
-      DJANGO_ALLOWED_HOSTS: '*'
+      ENVIRONMENT: ${FLAGSMITH_ENVIRONMENT:-production}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
       FLAGSMITH_DOMAIN: localhost:${FLAGSMITH_PORT:-8200}
-      DJANGO_SECRET_KEY: flagpilot-dev-secret
-      WAREHOUSE_CREDENTIALS_SECRET: flagpilot-warehouse-secret
-      ALLOW_REGISTRATION_WITHOUT_INVITE: 'true'
-      ENABLE_ADMIN_ACCESS_USER_PASS: 'true'
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-flagpilot-local-dev-django-key}
+      WAREHOUSE_CREDENTIALS_SECRET: ${WAREHOUSE_CREDENTIALS_SECRET:-flagpilot-local-dev-warehouse-key}
+      ALLOW_REGISTRATION_WITHOUT_INVITE: ${ALLOW_REGISTRATION_WITHOUT_INVITE:-true}
+      ENABLE_ADMIN_ACCESS_USER_PASS: ${ENABLE_ADMIN_ACCESS_USER_PASS:-true}
 
   flagsmith:
-    image: docker.flagsmith.com/flagsmith/flagsmith:latest
+    image: ${FLAGSMITH_IMAGE:-docker.flagsmith.com/flagsmith/flagsmith:latest}
     command: ["serve"]
     depends_on:
       migrate-db:
         condition: service_completed_successfully
     ports:
-      - "${FLAGSMITH_PORT:-8200}:8000"
+      - "127.0.0.1:${FLAGSMITH_PORT:-8200}:8000"
     environment:
       <<: *flagsmith-env
     healthcheck:
@@ -54,13 +55,13 @@ services:
     restart: unless-stopped
 
   flagsmith-task-processor:
-    image: docker.flagsmith.com/flagsmith/flagsmith:latest
+    image: ${FLAGSMITH_IMAGE:-docker.flagsmith.com/flagsmith/flagsmith:latest}
     command: ["run-task-processor"]
     depends_on:
       migrate-db:
         condition: service_completed_successfully
     ports:
-      - "${FLAGSMITH_TASK_PORT:-8201}:8000"
+      - "127.0.0.1:${FLAGSMITH_TASK_PORT:-8201}:8000"
     environment:
       <<: *flagsmith-env
     restart: unless-stopped

@@ -21,8 +21,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
+    build_cli_env,
     char_div4_estimate,
     eprint,
+    load_project_config,
     resolve_flagsmith_cli,
     run_cli,
     word_bpe_estimate,
@@ -301,25 +303,25 @@ OPERATIONS = [
         "operation": "flag_list",
         "description": "List all flags in environment",
         "raw_cli": "flagsmith flag list --json",
-        "filtered_cli": "flagsmith flag list --json --jq '[.[] | {name: .feature.name, enabled: .enabled}]'",
+        "filtered_cli": "flagsmith flag list --json --jq '[.[] | {feature, enabled}]'",
     },
     {
         "operation": "segment_blast_radius",
         "description": "Check segment overrides and identity blast radius",
-        "raw_cli": "flagsmith flag list --feature rate_limiter_v2 --json",
-        "filtered_cli": "flagsmith flag list --feature rate_limiter_v2 --json --jq '[.[] | {segment: .feature_segment, enabled: .enabled}]'",
+        "raw_cli": "flagsmith flag get onboarding_experience_mode --json",
+        "filtered_cli": "flagsmith flag get onboarding_experience_mode --json --jq '{feature, enabled, segment_overrides, identity_overrides}'",
     },
     {
         "operation": "experiment_metrics",
         "description": "Read experiment results and conversion data",
         "raw_cli": "flagsmith api api/v1/environments/<env_key>/experiments/<id>/results/ --json",
-        "filtered_cli": "flagsmith api api/v1/environments/<env_key>/experiments/<id>/results/ --json --jq '{variants: [.results[]? | {name: .variant, conversions: .conversions, samples: .evaluations, rate: .conversion_rate}]}'",
+        "filtered_cli": "flagsmith api api/v1/environments/<env_key>/experiments/<id>/results/ --json --jq '{variants: [.results.payload.metrics[0].variants | to_entries[] | {name: .key, conversions: .value.sum, samples: .value.n}], inference: .results.payload.metrics[0].inference}'",
     },
     {
         "operation": "identity_evaluation",
         "description": "Evaluate all flags for a specific identity",
-        "raw_cli": "flagsmith evaluate --identity user_42 --json",
-        "filtered_cli": "flagsmith evaluate --identity user_42 --json --jq '[.flags[] | {name: .feature.name, enabled: .enabled, value: .feature_state_value}]'",
+        "raw_cli": "flagsmith evaluate --identity persona_converged_0 --json",
+        "filtered_cli": "flagsmith evaluate --identity persona_converged_0 --json --jq '{flags: [.flags | to_entries[] | {name: .key, enabled: .value.enabled, value: .value.value}]}'",
     },
 ]
 
@@ -400,46 +402,50 @@ def run_fixture_audit() -> dict:
     return build_report(results, "fixture")
 
 
-def _live_pair(cli: str, extra_args: list[str], jq_filter: str) -> tuple[str, str]:
-    api_url = os.environ.get("FLAGSMITH_API_URL") or os.environ.get("FLAGSMITH_URL")
+def _live_pair(
+    cli: str, extra_args: list[str], jq_filter: str, cli_env: dict[str, str]
+) -> tuple[str, str]:
+    api_url = cli_env.get("FLAGSMITH_API_URL")
     base = [cli] + extra_args + ["--no-input"]
     if api_url:
-        base.extend(["--api-url", api_url])
-    raw_stdout = run_cli(base + ["--json"], timeout=15)
-    filt_stdout = run_cli(base + ["--json", "--jq", jq_filter], timeout=15)
+        base.extend(["--api-url", api_url, "--sdk-api-url", api_url])
+    raw_stdout = run_cli(base + ["--json"], timeout=15, env=cli_env)
+    filt_stdout = run_cli(base + ["--json", "--jq", jq_filter], timeout=15, env=cli_env)
     return raw_stdout, filt_stdout
 
 
 def run_live_audit() -> dict:
     """Run the audit using live Flagsmith CLI v2 calls (falling back per-op if needed)."""
     cli = resolve_flagsmith_cli()
-    env_key = os.environ.get("FLAGSMITH_DEV_ENV_KEY", "")
-    exp_id = os.environ.get("FLAGSMITH_EXPERIMENT_ID", "1")
+    cli_env = build_cli_env()
+    cfg = load_project_config()
+    env_key = cli_env.get("FLAGSMITH_DEV_ENV_KEY") or cfg.get("environment") or ""
+    exp_id = cli_env.get("FLAGSMITH_EXPERIMENT_ID", "1")
     results = []
 
     live_specs = [
         (
             ["flag", "list"] + (["-e", env_key] if env_key else []),
-            "[.[] | {name: .feature.name, enabled: .enabled}]",
+            "[.[] | {feature, enabled}]",
         ),
         (
-            ["flag", "list", "--feature", "rate_limiter_v2"] + (["-e", env_key] if env_key else []),
-            "[.[] | {segment: .feature_segment, enabled: .enabled}]",
+            ["flag", "get", "onboarding_experience_mode"] + (["-e", env_key] if env_key else []),
+            "{feature, enabled, segment_overrides, identity_overrides}",
         ),
         (
             ["api", f"api/v1/environments/{env_key}/experiments/{exp_id}/results/"],
-            "{variants: [.results[]? | {name: .variant, conversions: .conversions, samples: .evaluations, rate: .conversion_rate}]}",
+            "{variants: [.results.payload.metrics[0].variants | to_entries[] | {name: .key, conversions: .value.sum, samples: .value.n}], inference: .results.payload.metrics[0].inference}",
         ),
         (
-            ["evaluate", "--identity", "user_42"] + (["-e", env_key] if env_key else []),
-            "[.flags[] | {name: .feature.name, enabled: .enabled, value: .feature_state_value}]",
+            ["evaluate", "--identity", "persona_converged_0"] + (["-e", env_key] if env_key else []),
+            "{flags: [.flags | to_entries[] | {name: .key, enabled: .value.enabled, value: .value.value}]}",
         ),
     ]
 
     for i, op in enumerate(OPERATIONS):
         sub_args, jq_expr = live_specs[i]
         try:
-            raw_stdout, filt_stdout = _live_pair(cli, sub_args, jq_expr)
+            raw_stdout, filt_stdout = _live_pair(cli, sub_args, jq_expr, cli_env)
             source = "live"
         except Exception as exc:
             eprint(f"Warning: live operation '{op['operation']}' failed ({exc}); using fixture payload.")

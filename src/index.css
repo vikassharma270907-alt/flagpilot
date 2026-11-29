@@ -79,6 +79,7 @@
 /* Keycap badge for Flagsmith CLI commands */
 kbd {
   display: inline-block;
+  max-width: 100%;
   padding: 2px 6px;
   font-family: var(--font-mono);
   font-size: 0.75rem;

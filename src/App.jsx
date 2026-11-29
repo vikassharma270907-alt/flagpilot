@@ -51,9 +51,22 @@ export default function App() {
     };
   }, []);
 
+  const clearPrefill = useCallback(() => {
+    setApprovalPrefill(null);
+  }, []);
+
   const navigateTo = useCallback((viewId, payload = null) => {
     setActiveView(viewId);
-    setApprovalPrefill(payload);
+    setApprovalPrefill(
+      payload
+        ? {
+            ...payload,
+            requestId:
+              payload.requestId ||
+              `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          }
+        : null
+    );
     setMobileMenuOpen(false);
   }, []);
 
@@ -70,6 +83,21 @@ export default function App() {
   }, [navigateTo]);
 
   const activeNav = NAV_ITEMS.find((n) => n.id === activeView);
+
+  const flagsmithStatusLabel = !connected
+    ? 'offline'
+    : health?.status === 'ok' && health?.configured
+    ? 'self-hosted ok'
+    : health?.configured === false
+    ? 'unconfigured'
+    : health?.status || 'checking';
+
+  const flagsmithStatusColor =
+    connected && health?.status === 'ok' && health?.configured
+      ? 'text-[#16A34A]'
+      : connected && (health?.status === 'unreachable' || health?.configured === false)
+      ? 'text-[#D97706]'
+      : 'text-[#94A3B8]';
 
   const renderView = () => {
     switch (activeView) {
@@ -90,13 +118,13 @@ export default function App() {
         return (
           <ApprovalConsole
             prefill={approvalPrefill}
-            onClearPrefill={() => setApprovalPrefill(null)}
+            onClearPrefill={clearPrefill}
           />
         );
       case 'matrix':
-        return <OverviewMatrix health={health} />;
+        return <OverviewMatrix health={health} connected={connected} />;
       case 'audit':
-        return <SkillAuditView />;
+        return <SkillAuditView connected={connected} />;
       default:
         return null;
     }
@@ -143,6 +171,7 @@ export default function App() {
               <button
                 key={id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => navigateTo(id)}
                 className={`flex items-center gap-2.5 w-full h-9 px-3 rounded-md text-left text-sm transition-colors ${
                   active
@@ -162,13 +191,19 @@ export default function App() {
         </nav>
 
         <div className="px-4 py-3 border-t border-[rgba(148,163,184,0.14)] text-xs text-[#94A3B8] space-y-1">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span>Flagsmith</span>
+            <span className={`font-mono tabular-nums ${flagsmithStatusColor}`}>
+              {flagsmithStatusLabel}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
             <span>Flagsmith CLI</span>
             <span className={`font-mono tabular-nums ${health?.cliAvailable ? 'text-[#16A34A]' : 'text-[#94A3B8]'}`}>
               {health?.cliAvailable ? 'ready' : 'api-mode'}
             </span>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span>Release</span>
             <span className="font-mono tabular-nums">v1.0.0</span>
           </div>
@@ -184,6 +219,7 @@ export default function App() {
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation"
+              aria-expanded={mobileMenuOpen}
               className="p-2 -ml-2 rounded-md text-[#94A3B8] hover:text-[#F8FAFC] md:hidden"
             >
               <Menu size={18} strokeWidth={1.5} />
@@ -193,7 +229,7 @@ export default function App() {
             </h1>
           </div>
 
-          <div className="flex items-center gap-4 text-xs shrink-0">
+          <div className="flex items-center gap-3 text-xs shrink-0">
             {health?.flagsmithUrl && (
               <span className="hidden sm:inline text-[#94A3B8] font-mono tabular-nums">
                 {health.flagsmithUrl}

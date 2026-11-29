@@ -104,6 +104,13 @@ describe('bootstrap.mjs pure helpers', () => {
     assert.equal(cfg.flagsmithUrl, 'http://localhost:8200');
     assert.equal(cfg.orgName, 'FlagPilot');
     assert.equal(cfg.projectName, 'FlagPilot Demo');
+    assert.ok(cfg.firstName && cfg.lastName, 'must define firstName and lastName');
+    assert.ok(
+      !cfg.password.toLowerCase().includes(cfg.firstName.toLowerCase()) &&
+        !cfg.password.toLowerCase().includes(cfg.lastName.toLowerCase()) &&
+        !cfg.password.toLowerCase().includes('flagpilot'),
+      'password must be distinct from email and name to satisfy Django UserAttributeSimilarityValidator',
+    );
     assert.deepStrictEqual(cfg.environments, ['Development', 'Production']);
     assert.equal(cfg.mvFeature.name, 'onboarding_experience_mode');
     assert.equal(cfg.metric.name, 'first_eval_success');
@@ -172,9 +179,11 @@ describe('bootstrap.mjs pure helpers', () => {
     for (const key of [
       'FLAGSMITH_URL=http://localhost:8200',
       'FLAGSMITH_API_URL=http://localhost:8200',
-      'FLAGSMITH_SDK_API_URL=http://localhost:8200/api/v1',
+      'FLAGSMITH_SDK_API_URL=http://localhost:8200',
       'FLAGSMITH_ADMIN_TOKEN=tok_abc',
       'FLAGSMITH_API_KEY=tok_abc',
+      'FLAGSMITH_TOKEN=tok_abc',
+      'FLAGSMITH_API_KEY_localhost_8200=tok_abc',
       'FLAGSMITH_ORG_ID=1',
       'FLAGSMITH_PROJECT_ID=2',
       'FLAGSMITH_DEV_ENV_KEY=dev_key',
@@ -186,6 +195,38 @@ describe('bootstrap.mjs pure helpers', () => {
     ]) {
       assert.ok(env.includes(key), `.env output must contain ${key}`);
     }
+    assert.ok(
+      !env.includes('FLAGSMITH_SDK_API_URL=http://localhost:8200/api/v1'),
+      'FLAGSMITH_SDK_API_URL must omit /api/v1 because Flagsmith CLI v2 appends it automatically',
+    );
+  });
+
+  it('toHostSlug matches Flagsmith CLI v2 host scoping and formatEnvFile handles cloud vs hex tokens', () => {
+    assert.equal(builders.toHostSlug('http://localhost:8200'), 'localhost_8200');
+    assert.equal(builders.toHostSlug('http://127.0.0.1:8200'), '127_0_0_1_8200');
+    assert.equal(builders.toHostSlug('https://my-host-1.local:8200'), 'my__host__1_local_8200');
+
+    const cloudEnv = builders.formatEnvFile({
+      flagsmithUrl: 'https://api.flagsmith.com',
+      token: 'prefix.secret',
+      orgId: 1,
+      projectId: 2,
+      devEnvKey: 'dev_k',
+      prodEnvKey: 'prod_k',
+    });
+    assert.ok(!cloudEnv.includes('FLAGSMITH_API_KEY_api_flagsmith_com'));
+
+    const hexToken = 'd'.repeat(40);
+    const hexEnv = builders.formatEnvFile({
+      flagsmithUrl: 'http://localhost:8200',
+      token: hexToken,
+      orgId: 1,
+      projectId: 2,
+      devEnvKey: 'dev_k',
+      prodEnvKey: 'prod_k',
+    });
+    assert.ok(hexEnv.includes(`FLAGSMITH_ACCESS_TOKEN_localhost_8200=${hexToken}`));
+    assert.ok(!hexEnv.includes(`FLAGSMITH_API_KEY_localhost_8200=${hexToken}`));
   });
 });
 

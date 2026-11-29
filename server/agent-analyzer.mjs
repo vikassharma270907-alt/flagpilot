@@ -53,12 +53,11 @@ async function queryCliFlagContext(flagName) {
   try {
     return await runCliJson([
       'flag',
-      'list',
-      '--feature',
+      'get',
       flagName,
       '--json',
       '--jq',
-      '[.[] | {segment: .segment.name, enabled: .enabled}]',
+      '{enabled,value,segments:(.segment_overrides // 0)}',
       '-e',
       cfg.devEnvKey,
       '--api-url',
@@ -276,8 +275,14 @@ export function createAgentAnalyzer({
 
     const cfg = getConfig();
     const envTarget = cfg.prodEnvKey || '<PROD_ENV_KEY>';
-    const command = `flagsmith flag update ${featureName} --enable --value ${winningVariant} -e ${envTarget}`;
-    const rollbackCommand = `flagsmith flag update ${featureName} --value ${losingVariant} -e ${envTarget}`;
+    const prodFlagEntry = (matrix?.prod || []).find((f) => f.name === featureName);
+    const isMvFeature =
+      featureName === 'onboarding_experience_mode' ||
+      (Array.isArray(prodFlagEntry?.multivariateValues) && prodFlagEntry.multivariateValues.length > 0);
+    const weightFlag = isMvFeature && winningVariant !== losingVariant ? ` --weight ${winningVariant}=100` : '';
+    const rollbackWeightFlag = isMvFeature && winningVariant !== losingVariant ? ` --weight ${winningVariant}=0` : '';
+    const command = `flagsmith flag update ${featureName} --enable --value ${winningVariant}${weightFlag} -e ${envTarget} --yes`;
+    const rollbackCommand = `flagsmith flag update ${featureName} --enable --value ${losingVariant}${rollbackWeightFlag} -e ${envTarget} --yes`;
     const removalDiff = buildRemovalDiff(featureName, losingVariant, winningVariant, codeLocations, workspaceRoot);
 
     const blastRadius = {
@@ -369,15 +374,23 @@ export function createAgentAnalyzer({
 
     const cfg = getConfig();
     const envTarget = cfg.prodEnvKey || '<PROD_ENV_KEY>';
-    const command = `flagsmith flag disable ${matchedFlag} -e ${envTarget}`;
-    const rollbackCommand = `flagsmith flag enable ${matchedFlag} -e ${envTarget}`;
+    const command = `flagsmith flag disable ${matchedFlag} -e ${envTarget} --yes`;
+    const rollbackCommand = `flagsmith flag enable ${matchedFlag} -e ${envTarget} --yes`;
+
+    const segmentsAffected = typeof cliSegments?.segments === 'number'
+      ? cliSegments.segments
+      : Array.isArray(cliSegments?.segments)
+        ? cliSegments.segments.length
+        : Array.isArray(cliSegments)
+          ? cliSegments.length
+          : 0;
 
     const blastRadius = {
       dev: devFlag ? (devFlag.enabled ? 'Enabled in Development' : 'Already disabled in Development') : 'Unknown in Development',
       prod: prodFlag
         ? (prodFlag.enabled ? `ACTIVE in Production — disables ${matchedFlag} for all prod traffic` : 'Already disabled in Production')
         : `Disables ${matchedFlag} in Production immediately`,
-      segmentsAffected: Array.isArray(cliSegments) ? cliSegments.length : 0,
+      segmentsAffected,
       codeReferenceCount: codeLocations.length,
     };
 

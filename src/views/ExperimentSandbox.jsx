@@ -21,11 +21,42 @@ import {
   simulateExperiment,
 } from '../api.js';
 
+let flagsmithInitPromise = null;
+let flagsmithInitKey = null;
+
 function generateSessionId() {
   return `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-export default function ExperimentSandbox({ health, onProposeGraduation }) {
+function resolveFeatureState(enabled, rawValue) {
+  if (!enabled) return false;
+  if (rawValue !== null && rawValue !== undefined && rawValue !== '') {
+    return rawValue;
+  }
+  return true;
+}
+
+function evaluateRunnerFlags(currentMode, currentTraits) {
+  const rateLimiterFallback = currentTraits.plan === 'pro';
+  const onboardingEnabled = flagsmith.hasFeature('onboarding_experience_mode', { fallback: true });
+  const aiDiffEnabled = flagsmith.hasFeature('ai_diff_preview', { fallback: true });
+  const aiDiffValue = flagsmith.getValue('ai_diff_preview', { fallback: null }) ?? null;
+  const checkoutRetryEnabled = flagsmith.hasFeature('checkout_instant_retry', { fallback: true });
+  const checkoutRetryValue = flagsmith.getValue('checkout_instant_retry', { fallback: null }) ?? null;
+  const rateLimiterEnabled = flagsmith.hasFeature('rate_limiter_v2', { fallback: rateLimiterFallback });
+  const rateLimiterValue = flagsmith.getValue('rate_limiter_v2', { fallback: null }) ?? null;
+
+  return {
+    onboarding_experience_mode: onboardingEnabled
+      ? currentMode || 'variant_interactive_runner'
+      : 'control_static_docs',
+    ai_diff_preview: resolveFeatureState(aiDiffEnabled, aiDiffValue),
+    checkout_instant_retry: resolveFeatureState(checkoutRetryEnabled, checkoutRetryValue),
+    rate_limiter_v2: resolveFeatureState(rateLimiterEnabled, rateLimiterValue),
+  };
+}
+
+export default function ExperimentSandbox({ health, connected, onProposeGraduation }) {
   const [sessionId, setSessionId] = useState(() => generateSessionId());
   const [flagsmithReady, setFlagsmithReady] = useState(false);
   const [flagMode, setFlagMode] = useState(null);
@@ -39,56 +70,108 @@ export default function ExperimentSandbox({ health, onProposeGraduation }) {
   const [traits, setTraits] = useState({ plan: 'pro', beta: true });
   const [liveEvalResult, setLiveEvalResult] = useState(null);
   const [simLoading, setSimLoading] = useState(false);
-  const initRef = useRef(false);
+  const [isPreviewOverride, setIsPreviewOverride] = useState(false);
+  const [trackingError, setTrackingError] = useState(null);
+  const conversionFiredRef = useRef(false);
+  const copyTimerRef = useRef(null);
 
-  // Initialize Flagsmith SDK v12.6.0 with enableEvents: true (NO experiment check until user clicks!)
   useEffect(() => {
-    if (!health?.devEnvKey || !health?.flagsmithUrl || initRef.current) return;
-    initRef.current = true;
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
-    flagsmith
-      .init({
-        environmentID: health.devEnvKey,
-        api: `${health.flagsmithUrl}/api/v1/`,
-        enableEvents: true,
-        eventProcessorConfig: {
-          eventsApiUrl: `${health.flagsmithUrl}/api/v1/events/`,
-        },
-        preventFetch: false,
-      })
+  // Initialize Flagsmith SDK v12.6.0 cleanly once health provides devEnvKey & reachable URL
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!health?.devEnvKey || !health?.flagsmithUrl || health?.status === 'unreachable') {
+      setFlagsmithReady(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const configKey = `${health.devEnvKey}@${health.flagsmithUrl}`;
+    if (flagsmith.initialised && flagsmithInitKey === configKey) {
+      setFlagsmithReady(true);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!flagsmithInitPromise || flagsmithInitKey !== configKey) {
+      flagsmithInitKey = configKey;
+      flagsmithInitPromise = flagsmith
+        .init({
+          environmentID: health.devEnvKey,
+          api: `${health.flagsmithUrl}/api/v1/`,
+          enableEvents: true,
+          eventProcessorConfig: {
+            eventsApiUrl: `${health.flagsmithUrl}/api/`,
+          },
+          preventFetch: false,
+        })
+        .catch((err) => {
+          flagsmithInitPromise = null;
+          flagsmithInitKey = null;
+          throw err;
+        });
+    }
+
+    flagsmithInitPromise
       .then(() => {
-        setFlagsmithReady(true);
+        if (!cancelled) setFlagsmithReady(true);
       })
       .catch(() => {
-        setFlagsmithReady(false);
+        if (!cancelled) setFlagsmithReady(false);
       });
-  }, [health]);
 
-  // Fetch initial experiment summary from backend if available
+    return () => {
+      cancelled = true;
+    };
+  }, [health?.devEnvKey, health?.flagsmithUrl, health?.status]);
+
+  // Fetch initial experiment summary from backend if available, else show preview banner state
   useEffect(() => {
     let mounted = true;
     fetchExperimentSummary()
       .then((res) => {
         if (!mounted) return;
-        const normalized = normalizeExperimentMetrics(res?.metrics, 'live');
+        const normalized = normalizeExperimentMetrics(res?.metrics, res?.source || 'live');
         if (normalized) {
           setSimData(normalized);
+          return;
+        }
+        const preview = simulateExperiment('early');
+        if (res?.metrics?.warehouseRefreshing) {
+          setSimData({
+            ...preview,
+            source: 'simulated_preview',
+            warehouseRefreshing: true,
+            note: res.metrics.note || 'Flagsmith warehouse is refreshing — showing Bayesian preview.',
+          });
+        } else {
+          setSimData(preview);
         }
       })
       .catch(() => {
-        // Backend or warehouse not ready yet — user can trigger simulation buttons
+        if (mounted) setSimData(simulateExperiment('early'));
       });
     return () => {
       mounted = false;
     };
   }, []);
 
-  // Strict exposure hygiene: identify FIRST, then check onboarding_experience_mode ONLY on click
+  // Strict exposure hygiene: identify FIRST, then evaluate onboarding_experience_mode ONLY on click
   const startExposure = useCallback(async () => {
     setEvalStart(Date.now());
     setEvalDone(false);
     setElapsedMs(null);
     setLiveEvalResult(null);
+    setIsPreviewOverride(false);
+    setTrackingError(null);
+    conversionFiredRef.current = false;
 
     if (flagsmithReady) {
       try {
@@ -96,10 +179,11 @@ export default function ExperimentSandbox({ health, onProposeGraduation }) {
           plan: traits.plan,
           beta: String(traits.beta),
         });
-        const enabled = flagsmith.hasFeature('onboarding_experience_mode');
-        const expFlag = flagsmith.getExperimentFlag('onboarding_experience_mode');
-        const resolvedMode =
-          expFlag?.value || expFlag?.variant || 'control_static_docs';
+        const enabled = flagsmith.hasFeature('onboarding_experience_mode', { fallback: true });
+        const expFlag = flagsmith.getExperimentFlag('onboarding_experience_mode') ?? null;
+        const resolvedMode = enabled
+          ? expFlag?.value || expFlag?.variant || 'control_static_docs'
+          : 'control_static_docs';
         setFlagMode(resolvedMode);
         setExposureInfo({
           source: 'flagsmith-sdk',
@@ -107,10 +191,11 @@ export default function ExperimentSandbox({ health, onProposeGraduation }) {
           inExperiment: Boolean(expFlag?.experiment?.inExperiment),
           experimentName: expFlag?.experiment?.name || 'Quickstart Sandbox vs Static Docs',
         });
+        setLiveEvalResult(evaluateRunnerFlags(resolvedMode, traits));
         setExposed(true);
         return;
       } catch {
-        // Fall through to local fallback
+        // Fall through to local preview fallback
       }
     }
 
@@ -137,23 +222,35 @@ export default function ExperimentSandbox({ health, onProposeGraduation }) {
     setElapsedMs(null);
     setEvalDone(false);
     setLiveEvalResult(null);
+    setIsPreviewOverride(false);
+    setTrackingError(null);
+    conversionFiredRef.current = false;
   }, []);
 
   const handleCopy = useCallback((text) => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
+    if (!navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
+      })
+      .catch(() => {});
   }, []);
 
   const fireConversionEvent = useCallback(
-    async (ms) => {
+    async (ms, { syncTraits = true } = {}) => {
+      if (isPreviewOverride) return; // Preview mode — conversion telemetry paused
+      if (evalDone || conversionFiredRef.current) return; // Prevent duplicate conversion once evalDone === true
       if (flagsmithReady) {
         try {
-          await flagsmith.setTraits({
-            plan: traits.plan,
-            beta: String(traits.beta),
-          });
+          if (syncTraits) {
+            await flagsmith.setTraits({
+              plan: traits.plan,
+              beta: String(traits.beta),
+            });
+          }
           flagsmith.trackEvent('first_eval_success', {
             value: ms,
             traits: {
@@ -165,52 +262,32 @@ export default function ExperimentSandbox({ health, onProposeGraduation }) {
             },
           });
           await flagsmith.flushEvents();
-        } catch {
-          // Non-fatal in offline preview
+          conversionFiredRef.current = true;
+          setTrackingError(null);
+        } catch (err) {
+          setTrackingError(`Tracking/flush failed: ${err.message || 'unknown error'}`);
         }
       }
     },
-    [flagsmithReady, traits, flagMode]
+    [flagsmithReady, traits, flagMode, isPreviewOverride, evalDone]
   );
 
   const handleRunInteractiveEval = useCallback(async () => {
     const start = evalStart || Date.now();
     const duration = Math.max(12, Date.now() - start);
 
-    let evaluated = {
-      onboarding_experience_mode: flagMode || 'variant_interactive_runner',
-      ai_diff_preview: true,
-      checkout_instant_retry: true,
-      rate_limiter_v2: traits.plan === 'pro',
-    };
+    const evaluated = evaluateRunnerFlags(flagMode || 'variant_interactive_runner', traits);
 
-    if (flagsmithReady) {
-      try {
-        await flagsmith.setTraits({
-          plan: traits.plan,
-          beta: String(traits.beta),
-        });
-        const allFlags = flagsmith.getAllFlags();
-        if (allFlags && Object.keys(allFlags).length > 0) {
-          evaluated = Object.fromEntries(
-            Object.entries(allFlags).map(([k, v]) => [k, v.value ?? v.enabled])
-          );
-        }
-      } catch {
-        // Keep simulated evaluation values
-      }
-    }
-
-    await fireConversionEvent(duration);
+    await fireConversionEvent(duration, { syncTraits: true });
     setLiveEvalResult(evaluated);
     setElapsedMs(duration);
     setEvalDone(true);
-  }, [evalStart, flagMode, flagsmithReady, traits, fireConversionEvent]);
+  }, [evalStart, flagMode, traits, fireConversionEvent]);
 
   const handleControlVerify = useCallback(async () => {
     const start = evalStart || Date.now();
     const duration = Math.max(45, Date.now() - start);
-    await fireConversionEvent(duration);
+    await fireConversionEvent(duration, { syncTraits: true });
     setElapsedMs(duration);
     setEvalDone(true);
   }, [evalStart, fireConversionEvent]);
@@ -233,6 +310,14 @@ export default function ExperimentSandbox({ health, onProposeGraduation }) {
     setSimData(simulateExperiment(phase));
   }, []);
 
+  const activeCapabilities = liveEvalResult || evaluateRunnerFlags(flagMode || 'variant_interactive_runner', traits);
+
+  const sdkStatusText = flagsmithReady
+    ? 'Self-hosted Flagsmith SDK live'
+    : connected && health?.configured === false
+    ? 'Flagsmith setup pending (preview)'
+    : 'Offline preview mode';
+
   const sdkSnippet = `import flagsmith from '@flagsmith/flagsmith';
 
 await flagsmith.init({
@@ -242,8 +327,8 @@ await flagsmith.init({
 });
 
 await flagsmith.identify('${sessionId}');
-if (flagsmith.hasFeature('onboarding_experience_mode')) {
-  const flag = flagsmith.getExperimentFlag('onboarding_experience_mode');
+if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
+  const flag = flagsmith.getExperimentFlag('onboarding_experience_mode') ?? null;
   console.log('Variant:', flag?.value);
 }`;
 
@@ -251,9 +336,9 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
     <div className="space-y-6 max-w-5xl">
       {/* Session & SDK Status Strip */}
       <div className="card p-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
+        <div className="space-y-1 min-w-0">
           <span className="text-xs text-[#94A3B8]">Developer session identity</span>
-          <p className="font-mono text-sm tabular-nums text-[#F8FAFC]">{sessionId}</p>
+          <p className="font-mono text-sm tabular-nums text-[#F8FAFC] break-all">{sessionId}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -265,11 +350,12 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
             }`}
           >
             <span
-              className={`w-1.5 h-1.5 rounded-full ${
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                 flagsmithReady ? 'bg-[#16A34A]' : 'bg-[#D97706]'
               }`}
+              aria-hidden="true"
             />
-            {flagsmithReady ? 'Flagsmith SDK live' : 'Offline preview mode'}
+            {sdkStatusText}
           </span>
 
           {exposed && (
@@ -287,7 +373,7 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
 
       {/* Exposure Gate & Competing Onboarding Experiences */}
       {!exposed ? (
-        <div className="card p-6 flex flex-col items-center justify-center gap-4 min-h-[220px] text-center">
+        <div className="card p-5 sm:p-6 flex flex-col items-center justify-center gap-4 min-h-[220px] text-center">
           <div className="w-11 h-11 rounded-lg bg-[#1A1E2F] border border-[rgba(148,163,184,0.14)] flex items-center justify-center">
             <FlaskConical size={20} strokeWidth={1.5} className="text-[#16A34A]" />
           </div>
@@ -315,8 +401,8 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
           <div className="card p-4 status-rail status-rail--active pl-5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 text-xs text-[#94A3B8]">
               <span>Experiment arm:</span>
-              <span className="font-mono font-medium text-[#16A34A]">{flagMode}</span>
-              <span className="text-[rgba(148,163,184,0.3)]">|</span>
+              <span className="font-mono font-medium text-[#16A34A] break-all">{flagMode}</span>
+              <span className="text-[rgba(148,163,184,0.3)]" aria-hidden="true">|</span>
               <span>Channel:</span>
               <span className="font-mono text-[#CBD5E1]">{exposureInfo?.source}</span>
             </div>
@@ -326,8 +412,10 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
               <span className="text-[#94A3B8]">Preview arm:</span>
               <button
                 type="button"
+                aria-pressed={flagMode === 'control_static_docs'}
                 onClick={() => {
                   setFlagMode('control_static_docs');
+                  setIsPreviewOverride(true);
                   setEvalDone(false);
                 }}
                 className={`px-2 py-1 rounded font-mono transition-colors ${
@@ -340,8 +428,10 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
               </button>
               <button
                 type="button"
+                aria-pressed={flagMode === 'variant_interactive_runner'}
                 onClick={() => {
                   setFlagMode('variant_interactive_runner');
+                  setIsPreviewOverride(true);
                   setEvalDone(false);
                 }}
                 className={`px-2 py-1 rounded font-mono transition-colors ${
@@ -355,11 +445,24 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
             </div>
           </div>
 
+          {isPreviewOverride && (
+            <div className="px-3.5 py-2 rounded-lg bg-[#D97706]/10 border border-[#D97706]/20 text-xs text-[#D97706] flex items-center justify-between">
+              <span>Preview mode — conversion telemetry paused</span>
+              <span className="text-[11px] text-[#94A3B8]">Manual arm override active</span>
+            </div>
+          )}
+
+          {trackingError && (
+            <div className="px-3.5 py-2 rounded-lg bg-[#DC2626]/10 border border-[#DC2626]/20 text-xs text-[#DC2626] font-mono">
+              {trackingError}
+            </div>
+          )}
+
           {/* Control Arm: Static Docs Copy-Paste Guide */}
           {flagMode === 'control_static_docs' && (
-            <div className="card p-5 space-y-4">
+            <div className="card p-4 sm:p-5 space-y-4">
               <div className="flex items-center gap-2">
-                <BookOpen size={16} strokeWidth={1.5} className="text-[#94A3B8]" />
+                <BookOpen size={16} strokeWidth={1.5} className="text-[#94A3B8] shrink-0" />
                 <h3 className="text-sm font-medium text-[#F8FAFC]">
                   Control: Static SDK quickstart documentation
                 </h3>
@@ -399,7 +502,7 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
                 </button>
               ) : (
                 <div className="p-3 rounded-lg bg-[#16A34A]/10 text-xs text-[#16A34A] flex items-center gap-2 font-mono tabular-nums">
-                  <Check size={14} strokeWidth={1.5} />
+                  <Check size={14} strokeWidth={1.5} className="shrink-0" />
                   first_eval_success recorded ({elapsedMs}ms)
                 </div>
               )}
@@ -408,10 +511,10 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
 
           {/* Variant Arm: Preloaded Interactive Flagsmith Runner */}
           {flagMode === 'variant_interactive_runner' && (
-            <div className="card p-5 space-y-4">
-              <div className="flex items-center justify-between gap-2">
+            <div className="card p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Zap size={16} strokeWidth={1.5} className="text-[#16A34A]" />
+                  <Zap size={16} strokeWidth={1.5} className="text-[#16A34A] shrink-0" />
                   <h3 className="text-sm font-medium text-[#F8FAFC]">
                     Variant: Preloaded interactive Flagsmith runner
                   </h3>
@@ -425,6 +528,7 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
                   <span className="text-[#94A3B8] text-xs font-mono">plan</span>
                   <button
                     type="button"
+                    aria-pressed={traits.plan === 'pro'}
                     onClick={() =>
                       setTraits((t) => ({ ...t, plan: t.plan === 'free' ? 'pro' : 'free' }))
                     }
@@ -445,6 +549,7 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
                   <span className="text-[#94A3B8] text-xs font-mono">beta</span>
                   <button
                     type="button"
+                    aria-pressed={traits.beta}
                     onClick={() => setTraits((t) => ({ ...t, beta: !t.beta }))}
                     className="inline-flex items-center gap-1.5 text-xs font-mono"
                   >
@@ -458,6 +563,41 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
                     </span>
                   </button>
                 </div>
+              </div>
+
+              {/* Flagsmith-driven Runner Capability Toggles */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                {[
+                  {
+                    key: 'ai_diff_preview',
+                    label: 'AI diff preview',
+                    active: Boolean(activeCapabilities.ai_diff_preview),
+                  },
+                  {
+                    key: 'checkout_instant_retry',
+                    label: 'Checkout instant retry',
+                    active: Boolean(activeCapabilities.checkout_instant_retry),
+                  },
+                  {
+                    key: 'rate_limiter_v2',
+                    label: 'Rate limiter v2',
+                    active: Boolean(activeCapabilities.rate_limiter_v2),
+                  },
+                ].map((cap) => (
+                  <div
+                    key={cap.key}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#1A1E2F] border border-[rgba(148,163,184,0.14)]"
+                  >
+                    <span className="font-mono text-[#CBD5E1] truncate">{cap.key}</span>
+                    <span
+                      className={`font-mono tabular-nums shrink-0 ${
+                        cap.active ? 'text-[#16A34A]' : 'text-[#94A3B8]'
+                      }`}
+                    >
+                      {cap.active ? 'enabled' : 'disabled'}
+                    </span>
+                  </div>
+                ))}
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
@@ -474,9 +614,11 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
               {evalDone && (
                 <div className="space-y-3">
                   <div className="p-3 rounded-lg bg-[#16A34A]/10 text-xs text-[#16A34A] flex items-center gap-2 font-mono tabular-nums">
-                    <Check size={14} strokeWidth={1.5} />
-                    Event first_eval_success emitted in {elapsedMs}ms (plan={traits.plan}, beta=
-                    {String(traits.beta)})
+                    <Check size={14} strokeWidth={1.5} className="shrink-0" />
+                    <span>
+                      Event first_eval_success emitted in {elapsedMs}ms (plan={traits.plan}, beta=
+                      {String(traits.beta)})
+                    </span>
                   </div>
                   {liveEvalResult && (
                     <pre className="p-3 rounded-lg bg-[#1A1E2F] border border-[rgba(148,163,184,0.14)] text-xs font-mono text-[#CBD5E1] overflow-x-auto">
@@ -503,7 +645,11 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
               type="button"
               disabled={simLoading}
               onClick={() => handleSimulate('early')}
-              className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#1A1E2F] text-[#CBD5E1] border border-[rgba(148,163,184,0.14)] hover:bg-[#1A1E2F]/80 transition-colors"
+              className={`px-3 py-1.5 rounded-md text-xs font-medium bg-[#1A1E2F] border transition-colors ${
+                simData?.phase === 'early'
+                  ? 'text-[#F8FAFC] border-[rgba(148,163,184,0.32)]'
+                  : 'text-[#CBD5E1] border-[rgba(148,163,184,0.14)] hover:bg-[#1A1E2F]/80'
+              }`}
             >
               Simulate Early Sample (N=40)
             </button>
@@ -511,7 +657,11 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
               type="button"
               disabled={simLoading}
               onClick={() => handleSimulate('converged')}
-              className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#1A1E2F] text-[#CBD5E1] border border-[rgba(148,163,184,0.14)] hover:bg-[#1A1E2F]/80 transition-colors"
+              className={`px-3 py-1.5 rounded-md text-xs font-medium bg-[#1A1E2F] border transition-colors ${
+                simData?.phase === 'converged'
+                  ? 'text-[#16A34A] border-[#16A34A]/40'
+                  : 'text-[#CBD5E1] border-[rgba(148,163,184,0.14)] hover:bg-[#1A1E2F]/80'
+              }`}
             >
               Simulate Converged Run (N=400)
             </button>
@@ -523,7 +673,10 @@ if (flagsmith.hasFeature('onboarding_experience_mode')) {
                 } else {
                   window.dispatchEvent(
                     new CustomEvent('flagpilot:navigate', {
-                      detail: { view: 'approvals', payload: { workflow: 'graduate_experiment', metrics: simData } },
+                      detail: {
+                        view: 'approvals',
+                        payload: { workflow: 'graduate_experiment', metrics: simData },
+                      },
                     })
                   );
                 }

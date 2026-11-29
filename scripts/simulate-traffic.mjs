@@ -314,10 +314,10 @@ async function main() {
   }
 
   const env = loadDotEnv();
-  const flagsmithUrl = env.FLAGSMITH_URL || 'http://localhost:8200';
+  const flagsmithUrl = (env.FLAGSMITH_URL || env.FLAGSMITH_API_URL || 'http://localhost:8200').replace(/\/+$/, '');
   const devEnvKey = env.FLAGSMITH_DEV_ENV_KEY;
   const experimentId = env.FLAGSMITH_EXPERIMENT_ID;
-  const adminToken = env.FLAGSMITH_ADMIN_TOKEN || env.FLAGSMITH_API_KEY;
+  const adminToken = env.FLAGSMITH_ADMIN_TOKEN || env.FLAGSMITH_API_KEY || env.FLAGSMITH_TOKEN;
 
   if (!devEnvKey) {
     console.error('FLAGSMITH_DEV_ENV_KEY not set. Run `npm run bootstrap` first.');

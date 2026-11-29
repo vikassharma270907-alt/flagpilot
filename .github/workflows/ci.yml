@@ -1,60 +1,73 @@
-﻿name: Antigravity CI / CD Quality Gate
+﻿name: FlagPilot CI
 
 on:
   push:
-    branches: [ master, main ]
+    branches: [main, master]
   pull_request:
-    branches: [ master, main ]
+    branches: [main, master]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
-    name: Master Quality Gate (${{ matrix.os }} - Py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ['3.11', '3.12']
+    name: Build, Test & Skill Verification (Node 22 + Python 3.12)
+    runs-on: ubuntu-latest
     env:
-      PYTHONPATH: .
       PYTHONIOENCODING: utf-8
       PYTHONUTF8: "1"
-      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: 'pip'
+          python-version: "3.12"
 
-      - name: Install dependencies
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Install NVIDIA SkillSpector scanner
+        run: |
+          python -m pip install --no-cache-dir --upgrade pip
+          python -m pip install --no-cache-dir git+https://github.com/NVIDIA/skillspector.git
+          skillspector --help > /dev/null
+
+      - name: Production Vite build
+        run: npm run build
+
+      - name: Run FlagPilot test suite
+        run: npm test
+
+      - name: Run Track 04 Python skill --fixture checks
         shell: bash
         run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          if [ -f campushire-relay/requirements.txt ]; then pip install -r campushire-relay/requirements.txt; fi
-          pip install pytest pytest-asyncio anyio httpx httpx2
+          python -m py_compile skills/flagsmith-release-autopilot/scripts/*.py
 
-      - name: Syntax & Compilation Validation
-        shell: bash
-        run: |
-          if [ -d switch_agent ]; then python -m compileall -q switch_agent; fi
-          if [ -d campushire-relay ]; then python -m compileall -q campushire-relay; fi
-          if [ -d scripts ]; then python -m compileall -q scripts; fi
-          if [ -d tests ]; then python -m compileall -q tests; fi
-
-      - name: Run Master Verification Suite
-        shell: bash
-        run: |
-          if [ -f run_all_tests.py ]; then
-            python run_all_tests.py
-          elif [ -f scripts/run_all_tests.py ]; then
-            python scripts/run_all_tests.py
-          else
-            pytest -v
+          set +e
+          python skills/flagsmith-release-autopilot/scripts/graduate_experiment.py --fixture noisy --json
+          rc=$?
+          set -e
+          if [ "$rc" -ne 2 ]; then
+            echo "Expected exit code 2 for noisy fixture gate, got $rc"
+            exit 1
           fi
+
+          python skills/flagsmith-release-autopilot/scripts/graduate_experiment.py --fixture converged --json
+          python skills/flagsmith-release-autopilot/scripts/incident_killswitch.py --fixture --query "checkout_retry timeout" --json
+          python skills/flagsmith-release-autopilot/scripts/flagsmith_preflight.py --fixture --json
+          python skills/flagsmith-release-autopilot/scripts/token_audit.py --fixture --json
+
+      - name: Run SkillSpector security lint
+        run: npm run lint:skill

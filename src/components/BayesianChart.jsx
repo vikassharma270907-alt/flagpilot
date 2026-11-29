@@ -3,7 +3,19 @@ import React from 'react';
 export default function BayesianChart({ data }) {
   if (!data) return null;
 
-  const { control, variant, lift, diffCI, liftCI, winProb, crossesZero, source } = data;
+  const {
+    control,
+    variant,
+    lift,
+    diffCI,
+    liftCI,
+    winProb,
+    crossesZero,
+    source,
+    warehouseRefreshing,
+    note,
+  } = data;
+
   const svgWidth = 560;
   const svgHeight = 196;
   const chartLeft = 112;
@@ -39,21 +51,39 @@ export default function BayesianChart({ data }) {
       ? crossesZero
       : activeDiffCI.lower <= 0 && activeDiffCI.upper >= 0;
 
+  const isLive = source === 'live';
+
+  const isReady = activeDiffCI.lower > 0 && winProb >= 0.95;
+  const isLosing = activeDiffCI.upper < 0;
+  const railClass = isReady
+    ? 'status-rail--active'
+    : isLosing
+    ? 'status-rail--incident'
+    : 'status-rail--caution';
+
+  let bannerClass = 'bg-[#D97706]/10 text-[#D97706]';
+  let bannerText = 'Safety gate holds rollout — collect more samples';
+  if (isReady) {
+    bannerClass = 'bg-[#16A34A]/10 text-[#16A34A]';
+    bannerText = 'Interval strictly positive — ready for graduation';
+  } else if (isLosing) {
+    bannerClass = 'bg-[#DC2626]/10 text-[#DC2626]';
+    bannerText = 'Treatment trails control — do not graduate';
+  }
+
   return (
     <div
-      className={`card p-5 space-y-4 status-rail ${
-        isCrossZero ? 'status-rail--caution' : 'status-rail--active'
-      }`}
+      className={`card p-4 sm:p-5 space-y-4 status-rail ${railClass}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-0.5">
+        <div className="space-y-0.5 min-w-0">
           <h3 className="text-sm font-medium text-[#F8FAFC]">
             Bayesian conversion posterior (95% credible intervals)
           </h3>
           <p className="text-xs text-[#94A3B8]">
             Source:{' '}
             <span className="font-mono text-[#CBD5E1]">
-              {source === 'live' ? 'Flagsmith warehouse' : 'Bayesian preview'}
+              {isLive ? 'Self-hosted Flagsmith warehouse' : 'Bayesian simulation preview'}
             </span>
           </p>
         </div>
@@ -61,7 +91,7 @@ export default function BayesianChart({ data }) {
         <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
           <span className="text-[#94A3B8]">
             Relative lift:{' '}
-            <span className={lift >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}>
+            <span className={lift >= 0 ? 'text-[#16A34A]' : 'text-[#F87171]'}>
               {lift >= 0 ? '+' : ''}
               {lift.toFixed(1)}%
             </span>
@@ -81,12 +111,28 @@ export default function BayesianChart({ data }) {
         </div>
       </div>
 
+      {!isLive && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-lg bg-[#1A1E2F] border border-[rgba(148,163,184,0.14)] text-xs text-[#CBD5E1]"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-[#D97706] shrink-0" aria-hidden="true" />
+          <span>
+            {warehouseRefreshing
+              ? note ||
+                'Self-hosted Flagsmith analytics warehouse is refreshing or awaiting conversions — showing Bayesian preview until live Postgres rows land.'
+              : note ||
+                'Preview dataset active (not live warehouse rows). Run live evaluations or npm run simulate to populate self-hosted Flagsmith warehouse counts.'}
+          </span>
+        </div>
+      )}
+
       <div className="overflow-x-auto">
         <svg
           width={svgWidth}
           height={svgHeight}
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-          className="w-full min-w-[340px] h-auto"
+          className="w-full min-w-[320px] h-auto"
           role="img"
           aria-label="Bayesian credible interval whisker plot comparing Control and Variant conversion rates"
         >
@@ -122,6 +168,7 @@ export default function BayesianChart({ data }) {
             const xLow = scale(d.ci.lower);
             const xHigh = scale(d.ci.upper);
             const xMid = scale(d.rate);
+            const labelX = Math.min(Math.max(xMid, chartLeft + 68), chartRight - 68);
             return (
               <g key={label}>
                 <text
@@ -175,7 +222,7 @@ export default function BayesianChart({ data }) {
                 <circle cx={xMid} cy={y} r={5} fill={color} />
                 {/* Rate label */}
                 <text
-                  x={xMid}
+                  x={labelX}
                   y={y - 14}
                   textAnchor="middle"
                   fill={color}
@@ -193,11 +240,7 @@ export default function BayesianChart({ data }) {
 
       {/* Difference credible interval banner */}
       <div
-        className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-mono tabular-nums ${
-          isCrossZero
-            ? 'bg-[#D97706]/10 text-[#D97706]'
-            : 'bg-[#16A34A]/10 text-[#16A34A]'
-        }`}
+        className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-mono tabular-nums ${bannerClass}`}
       >
         <span>
           95% absolute lift CI: [{activeDiffCI.lower >= 0 ? '+' : ''}
@@ -208,9 +251,7 @@ export default function BayesianChart({ data }) {
             : ''}
         </span>
         <span className="font-sans font-medium">
-          {isCrossZero
-            ? 'Interval crosses zero — safety gate holds rollout'
-            : 'Interval strictly positive — ready for graduation'}
+          {bannerText}
         </span>
       </div>
     </div>

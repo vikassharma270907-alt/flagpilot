@@ -4,6 +4,7 @@ build/
 .vite/
 .env
 .env.local
+.env.*.local
 flagsmith.json
 *.log
 __pycache__/
@@ -14,6 +15,7 @@ coverage/
 Thumbs.db
 data/audit-log.json
 data/approvals.json
+data/*.tmp*
 .agents/
 .vscode/
 rollback-room/
