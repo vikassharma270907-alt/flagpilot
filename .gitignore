@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+.vite/
+.env
+.env.local
+flagsmith.json
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+coverage/
+.DS_Store
+Thumbs.db
+data/audit-log.json
+data/approvals.json
