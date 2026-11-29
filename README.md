@@ -1,158 +1,128 @@
-# FlagPilot
+# FlagPilot — Zero-Trust Feature Flag, Experimentation & Release Autopilot
 
-**Zero-Trust Feature Flag, Experimentation & Release Autopilot for Self-Hosted Flagsmith**
+> Built for **Toggle Wars: The Flagsmith Experimentation Hackathon** (WeMakeDevs × Flagsmith).
 
-FlagPilot solves four connected bottlenecks in feature-flag engineering: shipping experiments before Bayesian credible intervals clear zero, scrambling during production incidents to trace failing routes back to the culprit flag and segment blast radius, letting Development and Production flags drift out of sync with application code, and blowing up AI agent context windows with unfiltered Flagsmith JSON payloads.
+FlagPilot is a local Studio for reviewing a Flagsmith experiment, checking flag drift, and approving proposed releases. The self-hosted integration was developed against Flagsmith `v2.295.2`.
 
-Built 100% locally on open-source self-hosted Flagsmith (`docker.flagsmith.com/flagsmith/flagsmith:latest` + PostgreSQL warehouse) — **no Flagsmith Cloud account required**.
+The project explores four Toggle Wars workflows:
 
----
-
-## 4-Track Toggle Wars Coverage
-
-| Track | Theme | How FlagPilot Delivers | Key Files |
-| --- | --- | --- | --- |
-| **Track 01** | *Test Something Real* | A/B onboarding experiment (`onboarding_experience_mode`) splitting `control_static_docs` vs `variant_interactive_runner`, deferred `flagsmith.identify()` / `getExperimentFlag()`, `first_eval_success` occurrence conversion tracking, and Beta-Binomial Bayesian posterior + 95% credible interval analysis (`early` N=40 vs `converged` N=400). | [`src/views/ExperimentSandbox.jsx`](src/views/ExperimentSandbox.jsx), [`src/components/BayesianChart.jsx`](src/components/BayesianChart.jsx), [`scripts/simulate-traffic.mjs`](scripts/simulate-traffic.mjs) |
-| **Track 02** | *AI Agents and Feature Flags* | Propose-only AI analyzer (`graduate_experiment` & `incident_killswitch`) combining Flagsmith CLI v2, `git log`, and static code drift scanning. Enforces a Bayesian safety gate (`winProbability >= 0.95` and `ci.lower > 0`) and blocks all Flagsmith mutations behind an explicit human **Approve / Reject** gate with exact CLI + instant rollback commands and an append-only audit log. | [`server/agent-analyzer.mjs`](server/agent-analyzer.mjs), [`server/approval-engine.mjs`](server/approval-engine.mjs), [`src/views/ApprovalConsole.jsx`](src/views/ApprovalConsole.jsx) |
-| **Track 03** | *Build on Open Source Flagsmith* | Turnkey isolated Docker Compose stack (`8200`/`8201`), idempotent bootstrap script provisioning org/project/Dev+Prod environments/Master API key/Postgres analytics warehouse/flags/experiment, plus **FlagPilot Studio** (`4300`) with a Dev-vs-Prod Flag Matrix, static SDK Drift Scanner, and live Identity/Trait Evaluator. | [`docker-compose.yml`](docker-compose.yml), [`scripts/bootstrap.mjs`](scripts/bootstrap.mjs), [`server/flagsmith-client.mjs`](server/flagsmith-client.mjs), [`src/views/OverviewMatrix.jsx`](src/views/OverviewMatrix.jsx) |
-| **Track 04** | *Flagsmith Agent Skills* | Portable `agentskills.io`-compliant skill (`flagsmith-release-autopilot`) using Flagsmith CLI v2 `--json --jq` projections (95.2% byte & char/4 token reduction on the 4-operation benchmark), progressive disclosure (`SKILL.md` under 220 lines), `git` + CLI chaining, `--approve` safety guardrails, and NVIDIA SkillSpector verification. | [`skills/flagsmith-release-autopilot/SKILL.md`](skills/flagsmith-release-autopilot/SKILL.md), [`skills/flagsmith-release-autopilot/TOKEN_BENCHMARK.md`](skills/flagsmith-release-autopilot/TOKEN_BENCHMARK.md), [`src/views/SkillAuditView.jsx`](src/views/SkillAuditView.jsx) |
+1. **Track 01 — Test Something Real:** Live `@flagsmith/flagsmith` (`v12.6.0`) A/B sandbox (`onboarding_experience_mode`) comparing static quickstart docs vs. an interactive Flagsmith runner with strict exposure hygiene, real `$flag_exposure` + `first_eval_success` events, Bayesian posterior + 95% credible-interval visualization, and noisy (`N=40`) vs. converged (`N=400`) traffic simulation.
+2. **Track 02 — AI Agents and Feature Flags:** The approval console uses Flagsmith CLI `v2`, the Management API, `git log`, and repository scanning to prepare release and incident proposals. The operator reviews proposed execution and rollback commands. Decisions are logged locally.
+3. **Track 03 — Build on Open Source Flagsmith:** Isolated self-hosted Flagsmith Docker Compose stack (`docker-compose.yml` with PostgreSQL, Task Processor, and `EXPERIMENTATION_ENABLED=true`), zero-click idempotent bootstrap (`scripts/bootstrap.mjs`), Dev-vs-Prod Flag Parity Matrix, static Code-to-Flagsmith Drift Scanner, and live Identity & Trait Evaluation Simulator.
+4. **Track 04 — Flagsmith Agent Skills:** `agentskills.io`-compliant CLI skill (`skills/flagsmith-release-autopilot/SKILL.md`) chaining `flagsmith` CLI `v2` (`--json --jq`) with `git` and repo grep, enforcing Bayesian and dry-run production safety gates, benchmarked with `token_audit.py` and vetted with **NVIDIA SkillSpector** (`0` critical/high findings).
 
 ---
 
-## Self-Hosted Docker Quickstart (Zero Cloud Account Required)
+## Why FlagPilot Passes the "Delete Test"
 
-### Prerequisites
-
-- **Docker** & Docker Compose
-- **Node.js 22+** and npm
-- **Python 3.10+** (for Track 04 skill scripts)
-- **Flagsmith CLI v2** (`flagsmith`) and optionally **NVIDIA SkillSpector** (`skillspector`)
-
-### 1. Install dependencies
-
-```sh
-npm ci
-```
-
-### 2. Boot isolated Flagsmith + Postgres Warehouse (`8200` / `8201`)
-
-FlagPilot binds Flagsmith API/UI to host port **`8200`** and the Flagsmith Task Processor to **`8201`** (configured via `FLAGSMITH_PORT` and `FLAGSMITH_TASK_PORT`) so it never collides with existing port `8000`/`8001` services.
-
-```sh
-npm run docker:up
-```
-
-Wait until `http://localhost:8200/health/` responds `200 OK`.
-
-### 3. Bootstrap project, warehouse, flags, experiment & `.env`
-
-```sh
-npm run bootstrap
-```
-
-This idempotent script connects directly to your local Flagsmith container and creates:
-- Admin user (`admin@flagpilot.dev`), Organisation **`FlagPilot`**, and Project **`FlagPilot Demo`**
-- **`Development`** and **`Production`** environments + an Organisation Admin Master API key
-- Built-in **PostgreSQL Warehouse** connection (`warehouse_type: "postgres"`, `config: { "source": "flagsmith_database" }`)
-- Differentiated standard flags (`ai_diff_preview`, `checkout_instant_retry`, `rate_limiter_v2`, `stale_legacy_banner`)
-- Multivariate flag **`onboarding_experience_mode`** (`control_static_docs` default / 50%, `variant_interactive_runner` / 50%)
-- Occurrence metric **`first_eval_success`** and running experiment **`Quickstart Sandbox vs Static Docs`**
-- Gitignored `.env` and `flagsmith.json` files (never commit secrets)
-
-> **Self-Hosted Flagsmith CLI v2 Notes:**
-> - **Host-scoped auth:** When targeting self-hosted Flagsmith at `http://localhost:8200`, Flagsmith CLI v2 ignores plain `FLAGSMITH_API_KEY` and requires the host-scoped variable **`FLAGSMITH_API_KEY_localhost_8200`**.
-> - **SDK API URL base:** Set **`FLAGSMITH_SDK_API_URL=http://localhost:8200`** (without `/api/v1`) for Flagsmith CLI v2 `flagsmith evaluate`, because CLI v2 appends `/api/v1` internally (passing `/api/v1` causes `405 Method Not Allowed`). Meanwhile, the browser `@flagsmith/flagsmith` SDK uses `${FLAGSMITH_URL}/api/v1/`.
-
-### 4. Generate experiment exposure & conversion traffic
-
-Run either the early inconclusive cohort (`N=40`, blocked by Bayesian safety gate) or the converged cohort (`N=400`):
-
-```sh
-npm run simulate -- --phase=early --json
-npm run simulate -- --phase=converged --json
-```
-
-Inspect native Flagsmith assignments and Bayesian analysis in the local Flagsmith dashboard at `http://localhost:8200`.
-
-### 5. Build and launch FlagPilot Studio (`4300`)
-
-```sh
-npm run build
-npm start
-```
-
-Open **FlagPilot Studio** at `http://localhost:4300` (or run `npm run dev` to launch Express on `4300` + Vite HMR on `5173`).
-
----
-
-## "Use of Flagsmith" Removal Test Proof
-
-FlagPilot is engineered so **Flagsmith is the indispensable control plane** — removing Flagsmith breaks every core capability:
-
-1. **SDK Experimentation & Exposure Hygiene ([`ExperimentSandbox.jsx`](src/views/ExperimentSandbox.jsx)):** Initializes `@flagsmith/flagsmith` (`enableEvents: true`) against `FLAGSMITH_URL/api/v1/`. Identity assignment (`flagsmith.identify(sessionId, traits)`) and `flagsmith.getExperimentFlag('onboarding_experience_mode')` are deferred until explicit user start, then conversions emit `flagsmith.trackEvent('first_eval_success', ...)` and `flushEvents()`.
-2. **Dev vs. Prod State & Live Identity Evaluation ([`flagsmith-client.mjs`](server/flagsmith-client.mjs)):** Fetches live environment feature states (`environments/{envKey}/featurestates/`), evaluates arbitrary identities and transient traits against `POST /api/v1/identities/`, and queries experiment exposures/results from the Flagsmith Postgres warehouse.
-3. **Static Code-to-Flagsmith Drift Scanner ([`drift-scanner.mjs`](server/drift-scanner.mjs)):** Parses `src/` for `hasFeature`, `getValue`, `getExperimentFlag`, `useExperiment`, `useFlags`, and `trackExposureEvent`, comparing call sites against live Flagsmith environments to classify `healthy`, `orphan_in_code`, `stale_in_flagsmith`, `env_drift`, and `missing_fallback`.
-4. **Human-Gated CLI & REST Mutations ([`approval-engine.mjs`](server/approval-engine.mjs)):** AI analysis never touches Flagsmith directly. Only after an operator clicks **Approve** (`POST /api/approvals/:id/decide`) does `rolloutExperiment()` or `toggleFlag()` execute via Flagsmith CLI v2 (`flagsmith flag update` / `flag disable`) or REST API.
+Remove Flagsmith from FlagPilot and nothing works:
+- **Docker Stack & Bootstrap** provision a self-hosted Flagsmith instance, Postgres experimentation warehouse, multivariate flag, metric, and running experiment.
+- **Experiment Sandbox** initializes `@flagsmith/flagsmith` with `enableEvents: true`, calls `flagsmith.identify()`, defers `getExperimentFlag('onboarding_experience_mode')` until interaction, and records `trackEvent('first_eval_success')`.
+- **Bayesian Safety Gate & Agent Analyzer** pull live Flagsmith experiment results (`chance_to_win`, `ci_low`, `ci_high`) and block graduation whenever credible intervals cross zero.
+- **Approval Console & Agent Skill** execute real Flagsmith REST/CLI mutations (`flagsmith flag disable`, `flagsmith flag update`, multivariate rollout) only after explicit human approval.
 
 ---
 
 ## Architecture
 
+```text
+├── docker-compose.yml              # Self-hosted Flagsmith v2.295.2 + Postgres + Task Processor (ports 8200/8201)
+├── scripts/
+│   ├── bootstrap.mjs               # Zero-click idempotent org/project/env/warehouse/flag/experiment setup
+│   └── simulate-traffic.mjs        # Deterministic persona cohort simulator (--phase=early|converged)
+├── server/
+│   ├── index.mjs                   # Express API (port 4300) + static UI serving
+│   ├── flagsmith-client.mjs        # Flagsmith Admin/SDK API + Flagsmith CLI v2 wrapper
+│   ├── drift-scanner.mjs           # Static Code-to-Flagsmith scanner (healthy/orphan/stale/drift/fallback)
+│   ├── agent-analyzer.mjs          # Experiment graduation & incident kill-switch triage
+│   └── approval-engine.mjs         # Human-gated execution engine + append-only audit log
+├── src/                            # React 19 + Tailwind CSS v4 FlagPilot Studio & Experiment Sandbox
+├── skills/flagsmith-release-autopilot/
+│   ├── SKILL.md                    # agentskills.io compliant specification (<100 lines)
+│   ├── references/                 # Progressive-disclosure CLI & safety docs
+│   └── scripts/                    # graduate_experiment.py, incident_killswitch.py, flagsmith_preflight.py, token_audit.py
+└── tests/                          # node:test suites (bootstrap, server, frontend-smoke, skill + SkillSpector)
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│ FlagPilot Studio (React 19 + Tailwind v4 + Lucide, Vite -> dist/ :4300) │
-│  ├─ Experiment Sandbox     (@flagsmith/flagsmith SDK + BayesianChart)   │
-│  ├─ Approval Console       (Propose -> Human Approve/Reject -> Audit)   │
-│  ├─ Flag Matrix & Drift    (Dev vs Prod + Static AST/Regex + Traits)    │
-│  └─ Skill & Token Audit    (live --json --jq savings + SkillSpector)    │
-└──────────────────────────────┬──────────────────────────────────────────┘
-                               │ REST (/api/*)
-┌──────────────────────────────▼──────────────────────────────────────────┐
-│ FlagPilot Express Backend (server/index.mjs, port 4300)                 │
-│  ├─ /api/health, /api/flags/matrix, /api/evaluate/simulate              │
-│  ├─ /api/drift/scan, /api/experiments/summary, /api/experiments/sim*    │
-│  ├─ /api/agent/analyze -> Propose-Only (NEVER mutates Flagsmith)        │
-│  ├─ /api/approvals/:id/decide -> ONLY mutation gate + audit-log.json    │
-│  └─ /api/skill/audit -> runs token_audit.py & skillspector scan         │
-└──────────┬──────────────────────────────────────────┬───────────────────┘
-           │ Flagsmith CLI v2 (--json --jq) & REST    │ SDK & Events API
-┌──────────▼──────────────────────────────────────────▼───────────────────┐
-│ Self-Hosted Flagsmith v2.295.2 (Docker :8200 / Task Processor :8201)    │
-│  └─ PostgreSQL 15.5 + Built-in Analytics Warehouse (Experimentation)    │
-└─────────────────────────────────────────────────────────────────────────┘
+
+---
+
+## Quickstart (Local Self-Hosted Flagsmith)
+
+### Prerequisites
+- Node.js `>= 22`
+- Docker & Docker Compose v2
+- Python `>= 3.10`
+- Flagsmith CLI `v2.0.0` (`curl -fsSL https://get.flagsmith.com | sh` or `irm https://raw.githubusercontent.com/Flagsmith/flagsmith-cli/main/install.ps1 | iex`)
+
+### 1. Install dependencies & build the Studio UI
+```bash
+npm ci
+npm run build
 ```
+
+### 2. Boot self-hosted Flagsmith (isolated ports `8200` / `8201`)
+```bash
+npm run docker:up
+```
+
+### 3. Auto-provision org, environments, Postgres warehouse, flags, and experiment
+```bash
+npm run bootstrap
+```
+This idempotently creates the `FlagPilot` organization, `FlagPilot Demo` project, `Development` and `Production` environments, connects the Postgres analytics warehouse, seeds multivariate feature `onboarding_experience_mode` (`control_static_docs` vs. `variant_interactive_runner`), creates 4 differentiated Dev/Prod flags, starts the experiment, and writes `.env` + `flagsmith.json`.
+
+*(Optional)* Check live Flagsmith CLI wiring:
+```bash
+flagsmith config
+flagsmith flag list --json --jq '[.[] | {feature, enabled}]'
+```
+
+### 4. Simulate Experiment Traffic & Refresh Bayesian Results
+Run one modeled batch in a dedicated Development demo experiment. The phase names indicate the sample sizes and expected fixture behavior. Check the actual warehouse counts and interval before drawing a conclusion.
+```bash
+npm run simulate -- --phase=early
+npm run simulate -- --phase=converged
+```
+
+### 5. Launch FlagPilot Studio & Sandbox
+```bash
+npm start
+```
+Open **http://localhost:4300** (or **http://localhost:8200** for the self-hosted Flagsmith UI).
+
+For a walkthrough without Docker, run `npm ci`, `npm run build`, and `npm start` with the Flagsmith configuration unset. The Studio labels fixture data, and fixture-based proposals cannot roll out a flag.
+
+### Verified Development snapshot
+
+On November 29, 2026, the local Flagsmith warehouse reported 440 synthetic exposures and 170 attributed conversions for **Quickstart Sandbox vs Static Docs**. All exposed identities matched the traffic simulator's identifier format.
+
+| Layout | Exposures | First evaluation completed |
+| --- | ---: | ---: |
+| Static instructions | 213 | 58 (27.2%) |
+| Interactive runner | 227 | 112 (49.3%) |
+
+Flagsmith reported an estimated relative lift of **81.2%** and a **95% credible interval of +34.7% to +127.7% relative** for the modeled cohort. The snapshot came from the existing Development experiment. The fixture walkthrough uses its own data. A human trial would need a fresh cohort.
+
+[Sanitized FlagPilot experiment results](docs/flagpilot-results.json)
 
 ---
 
 ## Track 04: `flagsmith-release-autopilot` Agent Skill
 
-Located at [`skills/flagsmith-release-autopilot/`](skills/flagsmith-release-autopilot/SKILL.md), the skill follows the `agentskills.io` specification with progressive disclosure (`SKILL.md` is 87 lines; detailed CLI and safety references load on demand):
+Located at `skills/flagsmith-release-autopilot/`, adhering to the [Agent Skills Specification](https://agentskills.io/specification):
 
-- [`scripts/graduate_experiment.py`](skills/flagsmith-release-autopilot/scripts/graduate_experiment.py) — Reads experiment conversions (`flagsmith api ... --json --jq`), enforces `winProbability >= 0.95` and `95% CI_low > 0` (exit code `2` blocks noisy runs), finds code references via `git grep`, and emits rollout/rollback commands + cleanup PR steps (mutates only with `--approve`).
-- [`scripts/incident_killswitch.py`](skills/flagsmith-release-autopilot/scripts/incident_killswitch.py) — Maps an error keyword or trace to active flags, queries segment and identity blast radius via `flagsmith flag list --feature <name> --json --jq`, inspects `git log` / `git grep`, and outputs a human-gated disable command, instant enable rollback, and ready-to-file GitHub issue Markdown.
-- [`scripts/flagsmith_preflight.py`](skills/flagsmith-release-autopilot/scripts/flagsmith_preflight.py) — Compares Dev and Prod Flagsmith states against `git grep` and `git status` to detect `orphan_in_code`, `stale_in_flagsmith`, and `env_drift`.
-- [`scripts/token_audit.py`](skills/flagsmith-release-autopilot/scripts/token_audit.py) — Benchmarks raw `--json` vs `--json --jq` payloads across 4 lifecycle operations (`flag_list`, `segment_blast_radius`, `experiment_metrics`, `identity_evaluation`). In the recorded fixture benchmark ([`TOKEN_BENCHMARK.md`](skills/flagsmith-release-autopilot/TOKEN_BENCHMARK.md)), `--json --jq` achieves **95.2% byte reduction** (`72,812 -> 3,500` bytes), **95.2% char/4 token reduction** (`18,204 -> 878` tokens), and **94.8% BPE token reduction** (`13,760 -> 710` tokens).
-
-### Offline Skill Smoke Commands
-
-```sh
-python skills/flagsmith-release-autopilot/scripts/graduate_experiment.py --fixture noisy --json
-python skills/flagsmith-release-autopilot/scripts/graduate_experiment.py --fixture converged --json
-python skills/flagsmith-release-autopilot/scripts/incident_killswitch.py --fixture --query "checkout_retry timeout" --json
-python skills/flagsmith-release-autopilot/scripts/flagsmith_preflight.py --fixture --json
-python skills/flagsmith-release-autopilot/scripts/token_audit.py --fixture --json
-```
+- **Safe Experiment Graduation:** Blocks noisy/refreshing experiments (`exit 2`) if `win_probability < 0.95` or `ci_low <= 0`; prepares branch cleanup and requires `--approve` before mutating Flagsmith.
+- **Incident Kill-Switch:** Correlates error traces with `git log`, repo call sites, and Flagsmith CLI segment/identity overrides; dry-run by default unless `--approve` is passed.
+- **Token Efficiency Benchmark (`token_audit.py`):**
+  - **Live Flagsmith CLI (`--live`, 5-flag project):** `71.2%` byte reduction (`3,412 → 984` bytes) and `71.0%` token reduction (`855 → 248` tokens).
+  - **20-Flag Environment Fixture (`--fixture`):** `95.2%` byte reduction (`72,812 → 3,500` bytes) and `95.2%` token reduction (`18,204 → 878` tokens).
+  - Detailed breakdown in [`skills/flagsmith-release-autopilot/TOKEN_BENCHMARK.md`](skills/flagsmith-release-autopilot/TOKEN_BENCHMARK.md).
 
 ---
 
-## Verification Commands
+## Testing & Security Verification
 
-Run the full test suite, production frontend build, and NVIDIA SkillSpector security audit:
-
-```sh
+```bash
 npm test
-npm run build
-npm run lint:skill
 ```
-
-All Python skill scripts enforce `shell=False` list subprocess execution, strict argument/URL validation, zero `eval`/`exec`/`os.system`, and zero hardcoded secrets.
+Runs all `node:test` suites covering compose port isolation, bootstrap & Bayesian Beta-Binomial math, Express API + human-approval invariants, static drift scanning, Vite production bundling, and **NVIDIA SkillSpector** static security scanning (`0` critical/high findings).

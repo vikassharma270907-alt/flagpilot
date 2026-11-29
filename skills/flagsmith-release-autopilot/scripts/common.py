@@ -1,10 +1,10 @@
 """Common utilities for Flagsmith Release Autopilot skill scripts.
 
-Resolves the Flagsmith CLI and Git binaries safely, auto-loads Flagsmith keys
-from the repository .env without overwriting existing environment variables,
-propagates host-scoped Flagsmith CLI v2 auth env vars, runs subprocesses
-exclusively with list arguments (shell=False, explicit timeout), and parses
-JSON safely.
+Resolves the Flagsmith CLI and Git binaries safely, auto-loads allowlisted
+Flagsmith keys via python-dotenv without overwriting existing environment
+variables, propagates host-scoped Flagsmith CLI v2 auth env vars, runs
+subprocesses exclusively with list arguments (shell=False, explicit timeout),
+and parses JSON safely.
 """
 
 import json
@@ -39,39 +39,24 @@ def _repo_root() -> Path:
 
 
 def load_repo_dotenv(dotenv_path: Optional[Path] = None) -> None:
-    """Safely load allowlisted Flagsmith variables from repo .env if unset."""
-    if dotenv_path is None:
-        candidate = _repo_root() / ".env"
-        if not candidate.is_file():
-            cwd_candidate = Path.cwd() / ".env"
-            candidate = cwd_candidate if cwd_candidate.is_file() else candidate
-        dotenv_path = candidate
+    """Safely load allowlisted Flagsmith variables from repo dotenv config if unset."""
+    try:
+        from dotenv import dotenv_values, find_dotenv
+    except ImportError:
+        return
 
-    if not dotenv_path.is_file():
+    resolved = str(dotenv_path) if dotenv_path is not None else find_dotenv(usecwd=True)
+    if not resolved:
         return
 
     try:
-        content = dotenv_path.read_text(encoding="utf-8")
+        values = dotenv_values(resolved)
     except OSError:
         return
 
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        if key not in _DOTENV_ALLOWLIST:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
-        if value and not os.environ.get(key):
-            os.environ[key] = value
+    for key, value in values.items():
+        if key in _DOTENV_ALLOWLIST and value and not os.environ.get(key):
+            os.environ[key] = str(value).strip()
 
 
 load_repo_dotenv()

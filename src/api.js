@@ -1,10 +1,24 @@
-const API_BASE = '/api';
+export function resolveApiBase(configuredUrl = '') {
+  const base = configuredUrl.trim().replace(/\/+$/, '');
+  if (!base) return '/api';
+  return base.endsWith('/api') ? base : `${base}/api`;
+}
+
+const API_BASE = resolveApiBase(import.meta.env?.VITE_API_URL);
+const API_TOKEN =
+  typeof import.meta !== 'undefined' && import.meta.env?.VITE_FLAGPILOT_TOKEN
+    ? import.meta.env.VITE_FLAGPILOT_TOKEN
+    : null;
 
 async function request(path, options = {}) {
   const url = `${API_BASE}${path}`;
+  const headers = { 'Content-Type': 'application/json', ...options.headers };
+  if (API_TOKEN && !headers['Authorization'] && !headers['X-FlagPilot-Token']) {
+    headers['X-FlagPilot-Token'] = API_TOKEN;
+  }
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...options.headers },
     ...options,
+    headers,
   });
   const text = await res.text().catch(() => '');
   let parsed = null;
@@ -235,12 +249,13 @@ function buildAuditFromOperations(operations, security, meta = {}) {
     },
     security: security || {
       scanner: 'SkillSpector',
-      critical: 0,
-      high: 0,
-      medium: 0,
-      low: 0,
-      passed: true,
+      status: 'unavailable',
+      passed: false,
       findings: [],
+      critical: null,
+      high: null,
+      medium: null,
+      low: null,
     },
   };
 }
@@ -394,6 +409,7 @@ export function computeBayesianViewModel({
       beta: betaV,
     },
     lift,
+    liftPercent: Number(lift.toFixed(2)),
     diffCI,
     liftCI,
     winProb,
@@ -434,6 +450,9 @@ export function normalizeExperimentMetrics(payload, phaseFallback = 'custom') {
     });
     model.warehouseRefreshing = Boolean(payload.warehouseRefreshing);
     model.note = payload.note || null;
+    if (typeof payload.liftPercent === 'number') {
+      model.liftPercent = payload.liftPercent;
+    }
     if (typeof payload.winProbability === 'number' && payload.credibleInterval) {
       model.winProb = payload.winProbability;
       model.winProbability = payload.winProbability;

@@ -1,66 +1,33 @@
-# FlagPilot — Toggle Wars Submission Package
+# FlagPilot for Toggle Wars
 
-Ready-to-paste fields for the [Toggle Wars submission portal](https://www.wemakedevs.org/hackathons/flagsmith/submit) (`https://www.wemakedevs.org/hackathons/flagsmith/submit`), plus a 2:30 Demo Video Shotlist aligned with the 25% Demo Video judging criterion.
+## Entry
 
----
+**Project name** FlagPilot
 
-## Ready-to-Paste WeMakeDevs Submission Fields
+**Pitch** FlagPilot helps teams decide when a Flagsmith experiment is ready to roll out, review the proposed change, and rehearse their release workflow on a local stack.
 
-### Project Name
-```text
-FlagPilot
-```
+**Description** Set up self-hosted Flagsmith and use one studio to check a feature flag across environments, test the onboarding experience, or review a proposed rollout. The approval console blocks changes based on preview or caller-provided experiment data. The accompanying Agent Skill uses the Flagsmith CLI to check experiment readiness, investigate a possible flag regression, and inspect release drift.
 
-### Tracks Entered
-- [x] **Track 01:** Test Something Real ($2,000)
-- [x] **Track 02:** AI Agents and Feature Flags ($1,000)
-- [x] **Track 03:** Build on Open Source Flagsmith (PS5 + GTA 6 bundle)
-- [x] **Track 04:** Flagsmith Agent Skills ($500)
+The onboarding experiment asks whether an interactive quickstart helps more developers complete their first flag evaluation than static instructions. The conversion is `first_eval_success` following an enrolled exposure on `onboarding_experience_mode`. The local Development run used 440 simulated participants. The static instructions recorded 58 of 213 conversions (27.2%), and the interactive runner recorded 112 of 227 (49.3%). Flagsmith reported a relative lift of 81.2% and a 95% credible interval of +34.7% to +127.7% relative. The result measures the simulated behavior built into the traffic generator.
 
-### One-Line Pitch
-```text
-A zero-trust feature flag, Bayesian experimentation, and CLI release autopilot built natively on self-hosted Flagsmith with human-gated rollouts, code-drift detection, and >90% token-efficient agent skills.
-```
+## Track selection
 
-### Project Description
-```text
-FlagPilot is a full-stack feature-flag governance studio and portable AI agent skill suite built natively on self-hosted open-source Flagsmith (v2.295.2 + PostgreSQL warehouse) — requiring zero Flagsmith Cloud account.
+- **Track 03 · Build on Open Source Flagsmith.** Show the self-hosted integration, bootstrap, and environment parity workflow. Use a live walkthrough when the local instance is available.
+- **Track 04 · Flagsmith Agent Skills.** Show the portable skill's dry-run workflow and the release decision on noisy data. Report the measured fixture benchmark as 72,812 to 3,500 bytes across four operations (95.2% fewer bytes), and label the character-based token estimate.
+- **Track 02 · AI Agents and Feature Flags.** Demonstrate the proposal, what the reviewer sees, and where approval is required. A fixture demo can demonstrate a blocked change. Use a verified local dry run for any claim about live inputs.
+- **Track 01 · Test Something Real.** Show the native FlagPilot exposure and conversion counts. Explain the outcome definition, the relative lift interval, and what the synthetic cohort can validate.
 
-What it solves:
-1. Premature experiment rollouts (Track 01 — Test Something Real): FlagPilot runs an A/B onboarding experiment on multivariate flag `onboarding_experience_mode` (`control_static_docs` vs `variant_interactive_runner`) using `@flagsmith/flagsmith` (`enableEvents: true`). Evaluation via `flagsmith.identify()` and `getExperimentFlag()` is strictly deferred until explicit user start, and conversions emit `first_eval_success` events to the local Flagsmith Postgres warehouse. Built-in Beta-Binomial Bayesian analysis blocks graduation whenever the 95% credible interval crosses zero (`early` N=40) and unlocks graduation only after convergence (`converged` N=400, win probability >= 95%, CI lower bound > 0).
-2. Unsafe AI mutations & slow incident triage (Track 02 — AI Agents and Feature Flags): FlagPilot's analyzer chains Flagsmith CLI v2, `git log`, and static code scanning to diagnose incidents (`incident_killswitch`) or graduate experiments (`graduate_experiment`). AI analysis is strictly propose-only — it NEVER mutates Flagsmith directly. Every proposal enters a `PENDING` human approval queue with segment blast radius, removal diff, ready-to-file incident Markdown, exact Flagsmith CLI command, and instant inverse rollback command. Mutations execute only when an operator clicks Approve, recorded in an append-only audit log.
-3. Turnkey self-hosted developer tooling (Track 03 — Build on Open Source Flagsmith): Isolated Docker Compose stack (ports 8200/8201) + idempotent `npm run bootstrap` provisions org, project, Development/Production environments, Master API key, built-in Postgres analytics warehouse, 5 feature flags, and running experiment in one command. FlagPilot Studio (port 4300) adds a live Dev-vs-Prod Flag Matrix, static SDK Drift Scanner (`orphan_in_code`, `stale_in_flagsmith`, `env_drift`, `missing_fallback`), and live Identity/Trait evaluation simulator.
-4. Token-bloated agent workflows (Track 04 — Flagsmith Agent Skills): `skills/flagsmith-release-autopilot/` is a portable `agentskills.io` bundle powered by Flagsmith CLI v2 (`--json --jq`). Across 4 real lifecycle operations (`flag_list`, `segment_blast_radius`, `experiment_metrics`, `identity_evaluation`), `--json --jq` projections achieve a 95.2% byte and char/4 token reduction (72,812 -> 3,500 bytes; 18,204 -> 878 tokens) in the measured fixture benchmark, verified with NVIDIA SkillSpector (0 critical/high findings) and strict `--approve` mutation guards.
-```
+## Demo sequence
 
-### How Flagsmith Is Used (Removal Test)
-```text
-Removing Flagsmith completely breaks FlagPilot:
-- Client SDK (`@flagsmith/flagsmith` v12.6.0): Drives experiment arm assignment (`onboarding_experience_mode`), deferred exposure hygiene (`identify` + `getExperimentFlag`), feature/trait reads (`hasFeature`, `getValue`), and `first_eval_success` warehouse events.
-- Self-Hosted REST & Admin APIs: Powers the Dev-vs-Prod feature state matrix, live identity evaluation (`POST /api/v1/identities/`), experiment exposure/results ingestion (`USE_POSTGRES_FOR_ANALYTICS=true`), and bootstrap provisioning.
-- Flagsmith CLI v2 (`--json --jq`): Powers the Track 04 `flagsmith-release-autopilot` skill (`flag list`, `flag update`, `flag disable`, `flag enable`, `evaluate`, `api`), static drift verification, and human-approved mutations.
-```
+1. Open the Studio on the onboarding experiment. Compare the static instructions and interactive runner.
+2. Show how the fixture changes the simulated result and how the approval workflow treats its provenance.
+3. Show the parity or drift view and the portable CLI skill. Run the noisy graduation fixture and explain why it blocks.
+4. Show the native Flagsmith Development results. Explain that the experiment remains in Development and no production rollout was performed for this walkthrough.
 
-### AI Tooling & Disclosure (Per Hackathon Rules)
-```text
-We used AI coding assistants during development to accelerate scaffolding, UI polish, and test authoring. Every Flagsmith SDK call, self-hosted Postgres warehouse payload, Flagsmith CLI v2 `--json --jq` projection, Bayesian Beta-Binomial calculation, and security constraint was designed, inspected, and locally verified end-to-end against Docker Flagsmith v2.295.2, `npm test`, and NVIDIA SkillSpector.
-```
+## Submission links
 
-### Submission Links (Verify Public Access in Incognito Before Submitting)
-- **Public GitHub Repository URL:** `<ADD_PUBLIC_GITHUB_REPO_URL>`
-- **Public Demo Video URL (2:30):** `<ADD_PUBLIC_DEMO_VIDEO_URL>`
-- **Submission Portal:** https://www.wemakedevs.org/hackathons/flagsmith/submit
+- Public GitHub repository: publish the reviewed FlagPilot source package.
+- Public demo video: upload the FlagPilot walkthrough and check that a signed-out reviewer can open it.
+- [Official submission form](https://www.wemakedevs.org/hackathons/flagsmith/submit) · [Rules](https://www.wemakedevs.org/hackathons/flagsmith/rules) · [Schedule](https://www.wemakedevs.org/hackathons/flagsmith/schedule)
 
----
-
-## 2:30 Demo Video Shotlist (25% of Judging Score)
-
-> Keep pacing crisp, stay under 3 minutes (target **2:30**), use readable 16px+ terminal/editor font, and keep FlagPilot Studio (`http://localhost:4300`) and Self-Hosted Flagsmith (`http://localhost:8200`) side-by-side or cleanly switched.
-
-| Time | Segment | What to Show on Screen | Key Spoken Points |
-| --- | --- | --- | --- |
-| **0:00 – 0:15** | **15s Problem Hook** | Title / FlagPilot Studio overview + quick visual of 4 failures (noisy rollout, slow outage triage, Dev/Prod drift, giant raw JSON dump). | *"Teams ship experiments before credible intervals clear zero, waste minutes hunting culprit flags during outages, lose Dev/Prod parity, and burn thousands of LLM tokens on raw Flagsmith JSON. FlagPilot fixes all four — 100% locally on open-source Flagsmith."* |
-| **0:15 – 0:55** | **Track 01: Live A/B Sandbox + Self-Hosted Flagsmith Dashboard** | Show `localhost:4300` **Experiment sandbox** alongside `localhost:8200` Flagsmith UI (`Quickstart Sandbox vs Static Docs`). Click **Start quickstart evaluation**, toggle `plan`/`beta`, click **Evaluate flags and track conversion**. Click **Simulate Early Sample (N=40)** -> show CI crossing zero (blocked), then **Simulate Converged Run (N=400)** -> show >=95% win prob clearing zero. Flash terminal output of `npm run simulate -- --phase=converged --json` hitting Flagsmith Postgres warehouse. | *"No Flagsmith Cloud needed. Exposure is strictly deferred until user start (`identify` + `getExperimentFlag`), firing `first_eval_success` to Flagsmith's local Postgres warehouse. With N=40, the 95% credible interval crosses zero so rollout is blocked; at N=400, the interactive runner clears zero cleanly."* |
-| **0:55 – 1:40** | **Track 02 & 03: Drift Matrix + Human-Gated Approval Console** | Switch to **Flag matrix & drift** (`ai_diff_preview` Dev vs Prod drift, static code refs in `src/`, live identity trait test). Switch to **Approval console**: run `incident_killswitch` for `checkout_retry` and `graduate_experiment`. Point out **PENDING** status, blast radius, removal diff, GitHub issue markdown, and rollback CLI. Click **Approve** and verify Flagsmith UI (`localhost:8200`) reflects the change + audit log updates. | *"Agents never mutate Flagsmith autonomously. FlagPilot scans Dev vs Prod drift and git history, proposes exact CLI + rollback commands, and pauses at a human approval gate. Only clicking Approve executes the Flagsmith CLI/API change and writes the immutable audit log."* |
-| **1:40 – 2:15** | **Track 04: `flagsmith-release-autopilot` CLI Skill & Token Audit** | Show **Skill & token audit** tab + terminal running `graduate_experiment.py --fixture noisy` (exit code `2`), `incident_killswitch.py --live --query checkout_retry --json`, `flagsmith_preflight.py --live --json`, and `npm run lint:skill`. Highlight **95.2% token reduction** via `--json --jq` and **0 critical/high** SkillSpector findings. | *"Our Track 04 `agentskills.io` skill chains Flagsmith CLI v2 `--json --jq` with git to cut context size by 95.2% across 4 operations, enforces Bayesian and `--approve` guardrails, and passes NVIDIA SkillSpector with zero critical/high findings."* |
-| **2:15 – 2:30** | **Reproducibility & Close** | Terminal showing `npm run docker:up`, `npm run bootstrap`, `npm test`, and repo link. | *"Clone, run Docker up + bootstrap, and FlagPilot provisions the entire self-hosted Flagsmith stack in minutes. Everything is open source on GitHub — thanks for watching."* |
+AI coding tools helped with implementation and verification. Fixture figures and live Flagsmith observations are identified separately.

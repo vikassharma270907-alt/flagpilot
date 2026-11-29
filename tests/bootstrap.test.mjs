@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import dotenv from 'dotenv';
 
 // ---------------------------------------------------------------------------
 // 1. Docker Compose – port isolation & Flagsmith v2.295.2 config
@@ -36,6 +37,25 @@ describe('docker-compose.yml port isolation', () => {
     assert.ok(
       yaml.includes('${FLAGSMITH_TASK_PORT:-8201}:8000'),
       'task-processor port mapping must use 8201 default',
+    );
+  });
+
+  it('binds published ports to 127.0.0.1 loopback only', () => {
+    assert.ok(
+      yaml.includes('127.0.0.1:${FLAGSMITH_PORT:-8200}:8000'),
+      'flagsmith port must bind to 127.0.0.1',
+    );
+    assert.ok(
+      yaml.includes('127.0.0.1:${FLAGSMITH_TASK_PORT:-8201}:8000'),
+      'task-processor port must bind to 127.0.0.1',
+    );
+    assert.ok(
+      !yaml.includes("DJANGO_ALLOWED_HOSTS: '*'"),
+      'DJANGO_ALLOWED_HOSTS must not be hardcoded to wildcard *',
+    );
+    assert.ok(
+      !(/POSTGRES_PASSWORD:\s*password\s*$/m.test(yaml)),
+      'POSTGRES_PASSWORD must not be bare hardcoded "password"',
     );
   });
 
@@ -228,6 +248,77 @@ describe('bootstrap.mjs pure helpers', () => {
     assert.ok(hexEnv.includes(`FLAGSMITH_ACCESS_TOKEN_localhost_8200=${hexToken}`));
     assert.ok(!hexEnv.includes(`FLAGSMITH_API_KEY_localhost_8200=${hexToken}`));
   });
+
+  it('replaces bootstrap output without discarding Docker settings or saved admin credentials', () => {
+    const before = [
+      '# Existing Compose settings',
+      'POSTGRES_PASSWORD="db#password" # keep the volume credentials',
+      'DJANGO_SECRET_KEY=test-django-key',
+      'WAREHOUSE_CREDENTIALS_SECRET=test-warehouse-key',
+      'FLAGSMITH_PORT=8300',
+      'FLAGSMITH_ADMIN_EMAIL=admin@example.test',
+      'FLAGSMITH_ADMIN_PASSWORD=test-saved-admin-password',
+      'CUSTOM_NOTE="first line',
+      'FLAGSMITH_ADMIN_TOKEN=keep this literal line',
+      'last line"',
+      'export FLAGSMITH_ADMIN_TOKEN="old-token"',
+      'FLAGSMITH_ADMIN_TOKEN=older-token',
+      'FLAGSMITH_ACCESS_TOKEN_localhost_8300=old-cli-credential',
+      '',
+    ].join('\r\n');
+    const settings = dotenv.parse(before);
+    const config = builders.buildComposeConfig(settings);
+    assert.equal(config.passwordFromEnv, true);
+    assert.equal(config.password, 'test-saved-admin-password');
+    assert.equal(config.flagsmithUrl, 'http://localhost:8300');
+
+    const generated = builders.formatEnvFile({
+      flagsmithUrl: config.flagsmithUrl,
+      token: 'new-token',
+      orgId: 1,
+      projectId: 2,
+      devEnvKey: 'dev_key',
+      prodEnvKey: 'prod_key',
+    }, settings);
+    const obsolete = ['FLAGSMITH_ACCESS_TOKEN_localhost_8300'];
+    const merged = builders.mergeEnvFile(before, generated, obsolete);
+    const actual = dotenv.parse(merged);
+    assert.equal(actual.POSTGRES_PASSWORD, 'db#password');
+    assert.equal(actual.DJANGO_SECRET_KEY, settings.DJANGO_SECRET_KEY);
+    assert.equal(actual.WAREHOUSE_CREDENTIALS_SECRET, settings.WAREHOUSE_CREDENTIALS_SECRET);
+    assert.equal(actual.FLAGSMITH_ADMIN_PASSWORD, settings.FLAGSMITH_ADMIN_PASSWORD);
+    assert.equal(actual.CUSTOM_NOTE, settings.CUSTOM_NOTE);
+    assert.equal(actual.FLAGSMITH_PORT, '8300');
+    assert.equal(actual.FLAGSMITH_ADMIN_TOKEN, 'new-token');
+    assert.equal(actual.FLAGSMITH_API_KEY_localhost_8300, 'new-token');
+    assert.equal(actual.FLAGSMITH_ACCESS_TOKEN_localhost_8300, undefined);
+    assert.ok(merged.includes('# Existing Compose settings\r\n'));
+    assert.ok(merged.includes('# keep the volume credentials\r\n'));
+    assert.ok(!merged.includes('old-token') && !merged.includes('older-token'));
+    assert.equal(builders.mergeEnvFile(merged, generated, obsolete), merged);
+  });
+
+  it('shouldApplyFlagStates skips existing features unless --reset-flags is set', () => {
+    assert.equal(builders.shouldApplyFlagStates({ existed: false, resetFlags: false }), true);
+    assert.equal(builders.shouldApplyFlagStates({ existed: true, resetFlags: false }), false);
+    assert.equal(builders.shouldApplyFlagStates({ existed: true, resetFlags: true }), true);
+    assert.deepStrictEqual(builders.parseBootstrapArgs([]), { resetFlags: false });
+    assert.deepStrictEqual(builders.parseBootstrapArgs(['--reset-flags']), { resetFlags: true });
+  });
+
+  it('buildComposeConfig generates non-static random passwords when FLAGSMITH_ADMIN_PASSWORD is unset', () => {
+    const prev = process.env.FLAGSMITH_ADMIN_PASSWORD;
+    delete process.env.FLAGSMITH_ADMIN_PASSWORD;
+    try {
+      const a = builders.buildComposeConfig();
+      const b = builders.buildComposeConfig();
+      assert.equal(a.passwordFromEnv, false);
+      assert.ok(a.password.length >= 20, 'generated password should be >= 20 chars');
+      assert.notEqual(a.password, b.password, 'generated passwords must be random per invocation');
+    } finally {
+      if (prev !== undefined) process.env.FLAGSMITH_ADMIN_PASSWORD = prev;
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -326,6 +417,120 @@ describe('simulate-traffic.mjs pure helpers', () => {
     const a = sim.runSimulation('early', 777);
     const b = sim.runSimulation('early', 777);
     assert.deepStrictEqual(a, b);
+  });
+
+  it('parseFlagAssignment accepts valid enrolled control and variant responses', () => {
+    const ctrl = sim.parseFlagAssignment({
+      flags: [
+        {
+          feature: { name: 'onboarding_experience_mode' },
+          enabled: true,
+          feature_state_value: 'control_static_docs',
+          variant: 'control',
+          metadata: { experiment: { id: 1, in_experiment: true } },
+        },
+      ],
+    });
+    assert.deepStrictEqual(ctrl, {
+      enrolled: true,
+      variant: 'control_static_docs',
+      variantKey: 'control',
+    });
+
+    const variant = sim.parseFlagAssignment({
+      flags: [
+        {
+          feature: { name: 'onboarding_experience_mode' },
+          enabled: true,
+          feature_state_value: 'variant_interactive_runner',
+          variant: 'variant_interactive_runner',
+          metadata: { experiment: { id: 1, in_experiment: true } },
+        },
+      ],
+    });
+    assert.deepStrictEqual(variant, {
+      enrolled: true,
+      variant: 'variant_interactive_runner',
+      variantKey: 'variant_interactive_runner',
+    });
+  });
+
+  it('parseFlagAssignment rejects missing, disabled, unenrolled, or unknown flag states', () => {
+    assert.throws(
+      () => sim.parseFlagAssignment({ flags: [] }),
+      (err) => err.code === 'MISSING_FLAG',
+    );
+
+    assert.throws(
+      () =>
+        sim.parseFlagAssignment({
+          flags: [
+            {
+              feature: { name: 'onboarding_experience_mode' },
+              enabled: false,
+              feature_state_value: 'control_static_docs',
+            },
+          ],
+        }),
+      (err) => err.code === 'FLAG_DISABLED',
+    );
+
+    assert.throws(
+      () =>
+        sim.parseFlagAssignment({
+          flags: [
+            {
+              feature: { name: 'onboarding_experience_mode' },
+              enabled: true,
+              feature_state_value: 'control_static_docs',
+              metadata: { experiment: { id: 1, in_experiment: false } },
+            },
+          ],
+        }),
+      (err) => err.code === 'UNENROLLED',
+    );
+
+    assert.throws(
+      () =>
+        sim.parseFlagAssignment({
+          flags: [
+            {
+              feature: { name: 'onboarding_experience_mode' },
+              enabled: true,
+              feature_state_value: 'unexpected_value',
+            },
+          ],
+        }),
+      (err) => err.code === 'INVALID_VARIANT',
+    );
+  });
+
+  it('applyEventBatchResponse tracks non-OK HTTP batches and rejected events accurately', () => {
+    const state = {
+      acceptedTotal: 0,
+      rejectedTotal: 0,
+      failedBatches: [],
+      errors: [],
+    };
+    sim.applyEventBatchResponse(state, {
+      batchIndex: 0,
+      batchSize: 50,
+      ok: true,
+      status: 200,
+      data: { accepted: 48, rejected: [{ id: 1 }, { id: 2 }] },
+    });
+    sim.applyEventBatchResponse(state, {
+      batchIndex: 1,
+      batchSize: 25,
+      ok: false,
+      status: 502,
+      errorText: 'Bad Gateway',
+    });
+    assert.equal(state.acceptedTotal, 48);
+    assert.equal(state.rejectedTotal, 27);
+    assert.equal(state.failedBatches.length, 1);
+    assert.equal(state.failedBatches[0].status, 502);
+    assert.equal(state.errors.length, 2);
   });
 });
 

@@ -65,7 +65,9 @@ export default function OverviewMatrix({ health, connected }) {
       }
     } catch (err) {
       if (mountedRef.current) {
-        setMatrixNotice(err.message);
+        setMatrixNotice(
+          `Showing offline preview data — backend API unavailable (${err.message || 'connection error'})`
+        );
       }
     } finally {
       if (mountedRef.current) {
@@ -75,6 +77,9 @@ export default function OverviewMatrix({ health, connected }) {
 
     if (!mountedRef.current) return;
     setMatrixSource('preview');
+    if (!matrixNotice) {
+      setMatrixNotice('Showing offline preview data — backend API unavailable');
+    }
     setMatrix(
       normalizeFlagsMatrix({
         dev: [
@@ -237,13 +242,19 @@ export default function OverviewMatrix({ health, connected }) {
 
         {matrix && (
           <div className="card overflow-x-auto">
-            <table className="w-full text-xs">
+            <table className="w-full table-fixed text-xs">
+              <colgroup>
+                <col className="w-[32%]" />
+                <col />
+                <col />
+                <col className="w-12 sm:w-16" />
+              </colgroup>
               <thead>
                 <tr className="border-b border-[rgba(148,163,184,0.14)]">
-                  <th className="text-left px-4 py-2.5 text-[#94A3B8] font-medium">Flag</th>
-                  <th className="text-left px-4 py-2.5 text-[#94A3B8] font-medium">Development</th>
-                  <th className="text-left px-4 py-2.5 text-[#94A3B8] font-medium">Production</th>
-                  <th className="text-center px-4 py-2.5 text-[#94A3B8] font-medium">Parity</th>
+                  <th scope="col" className="text-left px-2 sm:px-3 py-2.5 text-[#94A3B8] font-medium">Flag</th>
+                  <th scope="col" className="text-left px-2 sm:px-3 py-2.5 text-[#94A3B8] font-medium wrap-anywhere">Development</th>
+                  <th scope="col" className="text-left px-2 sm:px-3 py-2.5 text-[#94A3B8] font-medium wrap-anywhere">Production</th>
+                  <th scope="col" className="text-center px-1 py-2.5 text-[#94A3B8] font-medium">Parity</th>
                 </tr>
               </thead>
               <tbody>
@@ -252,11 +263,11 @@ export default function OverviewMatrix({ health, connected }) {
                     key={flag.name}
                     className="border-b border-[rgba(148,163,184,0.14)] last:border-b-0"
                   >
-                    <td className="px-4 py-2.5 font-mono text-[#F8FAFC]">{flag.name}</td>
-                    <td className="px-4 py-2.5">
+                    <td className="px-2 sm:px-3 py-2.5 font-mono text-[#F8FAFC] wrap-anywhere">{flag.name}</td>
+                    <td className="px-2 sm:px-3 py-2.5">
                       {flag.dev ? (
                         <span
-                          className={`inline-flex items-center gap-1.5 font-mono tabular-nums ${
+                          className={`flex items-center gap-1.5 font-mono tabular-nums ${
                             flag.dev.enabled ? 'text-[#16A34A]' : 'text-[#94A3B8]'
                           }`}
                         >
@@ -266,16 +277,16 @@ export default function OverviewMatrix({ health, connected }) {
                             }`}
                             aria-hidden="true"
                           />
-                          {flag.dev.value ?? String(flag.dev.enabled)}
+                          <span className="min-w-0 wrap-anywhere">{flag.dev.value ?? String(flag.dev.enabled)}</span>
                         </span>
                       ) : (
                         <span className="text-[#94A3B8]">missing</span>
                       )}
                     </td>
-                    <td className="px-4 py-2.5">
+                    <td className="px-2 sm:px-3 py-2.5">
                       {flag.prod ? (
                         <span
-                          className={`inline-flex items-center gap-1.5 font-mono tabular-nums ${
+                          className={`flex items-center gap-1.5 font-mono tabular-nums ${
                             flag.prod.enabled ? 'text-[#16A34A]' : 'text-[#94A3B8]'
                           }`}
                         >
@@ -285,13 +296,13 @@ export default function OverviewMatrix({ health, connected }) {
                             }`}
                             aria-hidden="true"
                           />
-                          {flag.prod.value ?? String(flag.prod.enabled)}
+                          <span className="min-w-0 wrap-anywhere">{flag.prod.value ?? String(flag.prod.enabled)}</span>
                         </span>
                       ) : (
                         <span className="text-[#94A3B8]">missing</span>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 text-center">
+                    <td className="px-1 py-2.5 text-center">
                       {flag.parity ? (
                         <CheckCircle
                           size={14}
@@ -466,8 +477,8 @@ export default function OverviewMatrix({ health, connected }) {
                 onChange={(e) => setSimEnv(e.target.value)}
                 className="w-full px-3 py-1.5 rounded-md bg-[#1A1E2F] border border-[rgba(148,163,184,0.14)] text-xs font-mono text-[#F8FAFC]"
               >
-                <option value="dev">Development</option>
-                <option value="prod">Production</option>
+                <option value="dev">Development (Transient)</option>
+                <option value="prod" disabled>Production (Disabled — Dev only)</option>
               </select>
             </div>
           </div>

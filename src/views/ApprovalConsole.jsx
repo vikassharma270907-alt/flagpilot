@@ -338,7 +338,7 @@ export default function ApprovalConsole({ prefill, onClearPrefill }) {
           </div>
         </div>
 
-        <div className="card p-4 sm:p-5 space-y-3">
+        <div className="card @container/incident p-4 sm:p-5 space-y-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <AlertTriangle size={16} strokeWidth={1.5} className="text-[#F87171] shrink-0" />
@@ -350,7 +350,7 @@ export default function ApprovalConsole({ prefill, onClearPrefill }) {
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row gap-2">
+          <div className="flex flex-col @sm/incident:flex-row gap-2">
             <input
               type="text"
               value={traceInput}

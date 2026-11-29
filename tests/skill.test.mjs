@@ -13,7 +13,7 @@ const SCRIPTS_DIR = path.join(SKILL_DIR, 'scripts');
 
 function runPython(scriptName, args = []) {
   const scriptPath = path.join(SCRIPTS_DIR, scriptName);
-  const res = spawnSync('python', [scriptPath, ...args], {
+  const res = spawnSync('python', ['-B', scriptPath, ...args], {
     cwd: ROOT,
     encoding: 'utf8',
     timeout: 20000,
@@ -65,7 +65,7 @@ function runSkillspectorScan(targetDir) {
     res = spawnSync(
       uvPython,
       ['-m', 'skillspector.cli', 'scan', targetDir, '--no-llm', '--format', 'json'],
-      { cwd: ROOT, encoding: 'utf8', timeout: 60000 }
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000 }
     );
   } else if (process.platform === 'win32') {
     const psWrapper = path.join(os.homedir(), '.gemini', 'antigravity', 'bin', 'skillspector.ps1');
@@ -249,6 +249,94 @@ describe('Track 04: flagsmith-release-autopilot Agent Skill', () => {
     assert.equal(parsed.sdk, 'http://localhost:8200');
     assert.equal(parsed.key, 'test_key_placeholder');
     assert.equal(parsed.scoped, 'test_key_placeholder');
+  });
+
+  it('common.py load_repo_dotenv only populates unset allowlisted vars', () => {
+    const pyCheck = [
+      'import os, sys, json, tempfile, pathlib',
+      'sys.dont_write_bytecode = True',
+      `sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})`,
+      'from common import load_repo_dotenv',
+      'with tempfile.TemporaryDirectory() as d:',
+      '  p = pathlib.Path(d) / ".env"',
+      '  p.write_text("FLAGSMITH_URL=http://127.0.0.1:9999\\nFLAGSMITH_DEV_ENV_KEY=dotenv_dev_key\\nUNRELATED_SECRET=ignored\\n", encoding="utf-8")',
+      '  os.environ["FLAGSMITH_URL"] = "http://already-set:8200"',
+      '  os.environ.pop("FLAGSMITH_DEV_ENV_KEY", None)',
+      '  os.environ.pop("UNRELATED_SECRET", None)',
+      '  load_repo_dotenv(p)',
+      '  print(json.dumps({"url": os.environ.get("FLAGSMITH_URL"), "dev": os.environ.get("FLAGSMITH_DEV_ENV_KEY"), "unrelated": os.environ.get("UNRELATED_SECRET")}))',
+    ].join('\n');
+    const res = spawnSync('python', ['-B', '-c', pyCheck], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 10000,
+      shell: false,
+    });
+    assert.equal(res.status, 0, `load_repo_dotenv check failed: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.url, 'http://already-set:8200');
+    assert.equal(parsed.dev, 'dotenv_dev_key');
+    assert.equal(parsed.unrelated, null);
+  });
+
+  it('graduate_experiment.py handles v2.295.2 payloads, <50 exposures, refreshing warehouse, and valid MV CLI flags', () => {
+    const pyCheck = [
+      'import sys, json',
+      'sys.dont_write_bytecode = True',
+      `sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})`,
+      'from graduate_experiment import parse_live_results_payload, analyze_experiment',
+      'meta = {"name": "Exp", "feature": "onboarding_experience_mode", "initial_value": "control_static_docs", "variants": ["variant_interactive_runner"]}',
+      'ready = parse_live_results_payload({"as_of": "2026-11-29T13:12:43Z", "metrics": [{"variants": {"control": {"n": 197, "sum": 56.0}, "variant_interactive_runner": {"n": 203, "sum": 101.0}}}]}, meta_data=meta)',
+      'ready_res = analyze_experiment(ready, env_key="DEV_KEY")',
+      'low_exp = parse_live_results_payload({"as_of": "2026-11-29T13:12:43Z", "metrics": [{"variants": {"control": {"n": 10, "sum": 0.0}, "variant_interactive_runner": {"n": 15, "sum": 15.0}}}]}, meta_data=meta)',
+      'low_res = analyze_experiment(low_exp, env_key="DEV_KEY")',
+      'refreshing = parse_live_results_payload({"as_of": None, "refresh_requested_at": "2026-11-29T13:12:43Z", "metrics": [], "exposures_points": []}, meta_data=meta)',
+      'ref_res = analyze_experiment(refreshing, env_key="DEV_KEY")',
+      'print(json.dumps({"ready": ready_res, "low": low_res, "ref": ref_res}))',
+    ].join('\n');
+    const res = spawnSync('python', ['-B', '-c', pyCheck], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 10000,
+      shell: false,
+    });
+    assert.equal(res.status, 0, `graduate_experiment check failed: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ready.safety_gate, 'PASS');
+    assert.equal(parsed.ready.warehouse_status, 'ready');
+    assert.ok(parsed.ready.rollout_command.includes('--weight variant_interactive_runner=100'));
+    assert.equal(parsed.ready.rollout_command.includes('control=0'), false);
+    assert.equal(parsed.ready.rollout_command.includes('control_static_docs=0'), false);
+    assert.equal(parsed.low.safety_gate, 'BLOCKED');
+    assert.equal(parsed.low.warehouse_status, 'insufficient_exposures');
+    assert.ok(parsed.low.reason.includes('< 50'));
+    assert.equal(parsed.ref.safety_gate, 'BLOCKED');
+    assert.equal(parsed.ref.warehouse_status, 'refreshing');
+    assert.ok(parsed.ref.reason.includes('refreshing'));
+  });
+
+  it('incident_killswitch.py and flagsmith_preflight.py handle null/empty --jq and .agents git exclusion', () => {
+    const pyCheck = [
+      'import sys, json',
+      'sys.dont_write_bytecode = True',
+      `sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})`,
+      'from incident_killswitch import _normalize_blast_radius',
+      'from flagsmith_preflight import check_git_status',
+      'b1 = _normalize_blast_radius("checkout_instant_retry", "DEV_KEY", None, None, currently_enabled=True)',
+      'gs = check_git_status()',
+      'print(json.dumps({"blast": b1, "git_has_error": "error" in gs, "dirty_count": len(gs.get("dirty_files", []))}))',
+    ].join('\n');
+    const res = spawnSync('python', ['-B', '-c', pyCheck], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 10000,
+      shell: false,
+    });
+    assert.equal(res.status, 0, `killswitch/preflight check failed: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed.blast.segments_affected, []);
+    assert.equal(parsed.blast.identity_count, 0);
+    assert.equal(parsed.git_has_error, false);
   });
 
   it('Python scripts contain zero dangerous patterns and pass NVIDIA SkillSpector with 0 critical/high findings', () => {

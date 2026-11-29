@@ -3,7 +3,6 @@ name: flagsmith-release-autopilot
 description: Automates Flagsmith feature-flag lifecycle workflows with Flagsmith CLI v2 (--json --jq) and strict safety gates. Use when graduating experiments with Bayesian win-probability checks, running human-gated incident kill-switches with blast-radius and git triage, auditing code-to-Flagsmith drift and stale flags, or benchmarking CLI token efficiency.
 license: MIT
 compatibility: Requires Flagsmith CLI v2+, Python 3.10+, git, and optional gh CLI
-allowed-tools: "Read, Bash(flagsmith *), Bash(python *), Bash(git *)"
 metadata:
   author: "FlagPilot"
   version: "1.0.0"

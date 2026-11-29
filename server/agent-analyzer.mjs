@@ -162,6 +162,23 @@ function toUiApproval(proposal, extras = {}) {
   };
 }
 
+const graduationTarget = {
+  featureName: 'onboarding_experience_mode',
+  winningVariant: 'variant_interactive_runner',
+  losingVariant: 'control_static_docs',
+};
+
+export function isConfiguredGraduationTarget(target) {
+  return Object.entries(graduationTarget).every(([key, value]) => target?.[key] === value);
+}
+
+export function passesGraduationGate(metrics) {
+  const probability = metrics?.winProbability;
+  const { lower, upper } = metrics?.credibleInterval ?? {};
+  return Number.isFinite(probability) && probability >= 0.95 && probability <= 1 &&
+    Number.isFinite(lower) && lower > 0 && Number.isFinite(upper) && upper >= lower;
+}
+
 export function createAgentAnalyzer({
   flagsmithClient,
   driftScanner,
@@ -182,28 +199,30 @@ export function createAgentAnalyzer({
   };
 
   async function analyzeGraduation(params) {
-    const featureName = params.experiment || params.featureName || 'onboarding_experience_mode';
-    const winningVariant = params.winningVariant || 'variant_interactive_runner';
-    const losingVariant = params.losingVariant || 'control_static_docs';
+    const featureName = params.experiment || params.featureName || graduationTarget.featureName;
+    const winningVariant = params.winningVariant || graduationTarget.winningVariant;
+    const losingVariant = params.losingVariant || graduationTarget.losingVariant;
 
     // 1. Obtain Bayesian metrics from explicit input, live Flagsmith, or latest simulation
     let bayesian = null;
-    let dataSource = 'live';
+    let dataSource = 'none';
 
     if (params.experimentData?.control && params.experimentData?.variant) {
       bayesian = computeBayesianMetrics(params.experimentData);
-      dataSource = params.experimentData.source || 'provided';
+      dataSource = 'provided';
     } else if (params.metrics && typeof params.metrics.winProbability === 'number' && params.metrics.credibleInterval) {
       bayesian = {
         ...params.metrics,
-        converged: params.metrics.winProbability >= 0.95 && params.metrics.credibleInterval.lower > 0,
+        converged: passesGraduationGate(params.metrics),
       };
-      dataSource = params.metrics.source || 'provided';
+      dataSource = 'provided';
     } else {
       const summary = await flagsmithClient.getExperimentSummary();
-      if (summary?.metrics && summary.metrics.source === 'live' && typeof summary.metrics.winProbability === 'number') {
+      if (summary?.source === 'live' && summary.metrics?.source === 'live') {
         bayesian = summary.metrics;
-        dataSource = 'live';
+        dataSource = isConfiguredGraduationTarget({ featureName, winningVariant, losingVariant })
+          ? 'live'
+          : 'different_experiment';
       } else {
         const sim = getLatestSimulation();
         if (sim?.bayesian) {
@@ -211,7 +230,7 @@ export function createAgentAnalyzer({
           dataSource = 'simulated_preview';
         } else if (summary?.metrics && typeof summary.metrics.winProbability === 'number') {
           bayesian = summary.metrics;
-          dataSource = summary.metrics.source || 'simulated_preview';
+          dataSource = 'simulated_preview';
         } else {
           bayesian = computeBayesianMetrics({
             control: { conversions: 0, total: 0 },
@@ -227,7 +246,7 @@ export function createAgentAnalyzer({
     const ciLower = Number(bayesian.credibleInterval?.lower ?? -1);
     const ciUpper = Number(bayesian.credibleInterval?.upper ?? 1);
 
-    if (winProb < 0.95 || ciLower <= 0) {
+    if (!passesGraduationGate(bayesian)) {
       const reasons = [];
       if (winProb < 0.95) {
         reasons.push(`win probability ${(winProb * 100).toFixed(1)}% is below 95.0% threshold`);
@@ -235,6 +254,7 @@ export function createAgentAnalyzer({
       if (ciLower <= 0) {
         reasons.push(`95% credible interval [${ciLower.toFixed(4)}, ${ciUpper.toFixed(4)}] crosses or includes zero`);
       }
+      if (reasons.length === 0) reasons.push('the statistical bounds are invalid');
       const explanation = `Bayesian safety gate blocked rollout for "${featureName}": ${reasons.join(' and ')}. Collect more samples before graduating.`;
 
       return {
@@ -273,7 +293,7 @@ export function createAgentAnalyzer({
     const matrix = await flagsmithClient.getFlagsMatrix();
     const matrixRow = (matrix?.flags || []).find((f) => f.name === featureName);
 
-    const cfg = getConfig();
+    const cfg = flagsmithClient.getConfig?.() ?? getConfig();
     const envTarget = cfg.prodEnvKey || '<PROD_ENV_KEY>';
     const prodFlagEntry = (matrix?.prod || []).find((f) => f.name === featureName);
     const isMvFeature =
@@ -311,6 +331,8 @@ export function createAgentAnalyzer({
         winningVariant,
         losingVariant,
         envKey: 'prod',
+        dataSource,
+        previewOnly: dataSource !== 'live',
         blastRadius,
         codeLocations,
         removalDiff,
@@ -372,7 +394,7 @@ export function createAgentAnalyzer({
     const matchingRefs = codeRefs.filter((r) => (r.flagName || r.flag) === matchedFlag);
     const codeLocations = matchingRefs.map((r) => `${r.file}:L${r.line}`);
 
-    const cfg = getConfig();
+    const cfg = flagsmithClient.getConfig?.() ?? getConfig();
     const envTarget = cfg.prodEnvKey || '<PROD_ENV_KEY>';
     const command = `flagsmith flag disable ${matchedFlag} -e ${envTarget} --yes`;
     const rollbackCommand = `flagsmith flag enable ${matchedFlag} -e ${envTarget} --yes`;

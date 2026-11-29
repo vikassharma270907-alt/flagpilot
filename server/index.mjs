@@ -13,7 +13,7 @@ import dotenv from 'dotenv';
 import * as defaultFlagsmithClient from './flagsmith-client.mjs';
 import * as defaultDriftScanner from './drift-scanner.mjs';
 import { createApprovalEngine } from './approval-engine.mjs';
-import { createAgentAnalyzer } from './agent-analyzer.mjs';
+import { createAgentAnalyzer, isConfiguredGraduationTarget, passesGraduationGate } from './agent-analyzer.mjs';
 
 dotenv.config({ quiet: true });
 
@@ -52,42 +52,19 @@ function runLocalSimulationBatch(phase = 'converged', seedInput = 2026) {
 }
 
 // Redact environment keys from commands to prevent leaking secrets via API responses
-function redactEnvKeys(text, cfg) {
-  if (!text || typeof text !== 'string') return text;
-  let result = text;
-  if (cfg.prodEnvKey) {
-    result = result.replaceAll(cfg.prodEnvKey, '<PROD_ENV_KEY>');
+function redactCredentials(value, cfg) {
+  if (typeof value === 'string') {
+    return [
+      [cfg.adminToken, '<ADMIN_TOKEN>'],
+      [cfg.prodEnvKey, '<PROD_ENV_KEY>'],
+      [cfg.devEnvKey, '<DEV_ENV_KEY>'],
+    ].reduce((text, [secret, label]) => secret ? text.replaceAll(secret, label) : text, value);
   }
-  if (cfg.devEnvKey) {
-    result = result.replaceAll(cfg.devEnvKey, '<DEV_ENV_KEY>');
+  if (Array.isArray(value)) return value.map(item => redactCredentials(item, cfg));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactCredentials(item, cfg)]));
   }
-  return result;
-}
-
-function redactProposal(proposal, cfg) {
-  if (!proposal) return proposal;
-  return {
-    ...proposal,
-    command: redactEnvKeys(proposal.command, cfg),
-    rollbackCommand: redactEnvKeys(proposal.rollbackCommand, cfg),
-    analysis: proposal.analysis
-      ? {
-          ...proposal.analysis,
-          // Redact commands inside analysis too
-          ...(proposal.analysis.githubIssueMarkdown
-            ? { githubIssueMarkdown: redactEnvKeys(proposal.analysis.githubIssueMarkdown, cfg) }
-            : {}),
-        }
-      : proposal.analysis,
-    metadata: proposal.metadata
-      ? {
-          ...proposal.metadata,
-          ...(proposal.metadata.githubIssueMarkdown
-            ? { githubIssueMarkdown: redactEnvKeys(proposal.metadata.githubIssueMarkdown, cfg) }
-            : {}),
-        }
-      : proposal.metadata,
-  };
+  return value;
 }
 
 function resolveSkillspectorInvocation(skillDir) {
@@ -129,13 +106,13 @@ function resolveSkillspectorInvocation(skillDir) {
   return null;
 }
 
-async function runSkillAuditSubprocesses(workspaceRoot, { skipSkillspector = false, skillspectorTimeoutMs = 70000, _securityCache = null } = {}) {
+async function runSkillAuditSubprocesses(workspaceRoot, { skipSkillspector = false, skillspectorTimeoutMs = 120000, _securityCache = null } = {}) {
   const tokenScript = path.join(workspaceRoot, 'skills', 'flagsmith-release-autopilot', 'scripts', 'token_audit.py');
   const skillDir = path.join(workspaceRoot, 'skills', 'flagsmith-release-autopilot');
   const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
 
   const tokenPromise = fs.existsSync(tokenScript)
-    ? execFileAsync(pythonBin, [tokenScript, '--fixture', '--json'], {
+    ? execFileAsync(pythonBin, ['-B', tokenScript, '--fixture', '--json'], {
         cwd: workspaceRoot,
         timeout: 15000,
         shell: false,
@@ -300,9 +277,19 @@ async function runSkillAuditSubprocesses(workspaceRoot, { skipSkillspector = fal
   };
 }
 
+function hasVerifiedGraduationProvenance(proposal) {
+  return proposal.metadata?.previewOnly === false && proposal.metadata.dataSource === 'live' &&
+    isConfiguredGraduationTarget(proposal.metadata) && proposal.metadata.envKey === 'prod';
+}
+
+function isPreviewProposal(proposal) {
+  return proposal.metadata?.previewOnly === true ||
+    (proposal.action === 'graduate_experiment' && !hasVerifiedGraduationProvenance(proposal));
+}
+
 async function executeProposalMutation(proposal, flagsmithClient) {
   // Block execution of preview/simulated proposals — require live warehouse data
-  if (proposal.metadata?.previewOnly === true) {
+  if (isPreviewProposal(proposal)) {
     throw new Error(
       'Cannot execute proposal based on simulated/caller-provided metrics. ' +
       'Live warehouse data is required to mutate Production. ' +
@@ -311,15 +298,10 @@ async function executeProposalMutation(proposal, flagsmithClient) {
   }
 
   if (proposal.action === 'graduate_experiment') {
-    // Validate required metadata fields
-    const featureName = proposal.metadata?.featureName;
-    const winningVariant = proposal.metadata?.winningVariant;
-    const envKey = proposal.metadata?.envKey || 'prod';
-    if (!featureName || typeof featureName !== 'string') {
-      throw new Error('Proposal metadata.featureName is required for graduate_experiment execution');
-    }
-    if (!winningVariant || typeof winningVariant !== 'string') {
-      throw new Error('Proposal metadata.winningVariant is required for graduate_experiment execution');
+    const { featureName, winningVariant, envKey } = proposal.metadata;
+    const summary = await flagsmithClient.getExperimentSummary();
+    if (summary?.source !== 'live' || summary.metrics?.source !== 'live' || !passesGraduationGate(summary.metrics)) {
+      throw new Error('Cannot execute proposal: current Flagsmith results do not pass the graduation gate.');
     }
     return flagsmithClient.rolloutExperiment(null, { featureName, winningVariant, envKey });
   }
@@ -562,19 +544,7 @@ export function createApp(deps = {}) {
 
       const result = await agentAnalyzer.analyze(workflow, body);
 
-      // Redact env keys from proposals before returning to client
-      if (result.proposal) {
-        result.proposal = redactProposal(result.proposal, cfg);
-      }
-      if (result.approval) {
-        result.approval = {
-          ...result.approval,
-          command: redactEnvKeys(result.approval.command, cfg),
-          rollbackCommand: redactEnvKeys(result.approval.rollbackCommand, cfg),
-        };
-      }
-
-      res.json(result);
+      res.json(redactCredentials(result, cfg));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -584,9 +554,7 @@ export function createApp(deps = {}) {
   app.get('/api/approvals', apiTokenGuard, (_req, res) => {
     try {
       const proposals = approvalEngine.getProposals();
-      // Redact env keys from all proposals
-      const redacted = proposals.map((p) => redactProposal(p, cfg));
-      res.json(redacted);
+      res.json(redactCredentials(proposals, cfg));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -595,7 +563,7 @@ export function createApp(deps = {}) {
   app.get('/api/approvals/audit', apiTokenGuard, (_req, res) => {
     try {
       const audit = approvalEngine.getAuditLog();
-      res.json(audit);
+      res.json(redactCredentials(audit, cfg));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -637,7 +605,7 @@ export function createApp(deps = {}) {
         if (!proposal) {
           return res.status(404).json({ error: `Proposal "${id}" not found` });
         }
-        if (proposal.metadata?.previewOnly === true) {
+        if (isPreviewProposal(proposal)) {
           return res.status(409).json({
             error: 'Cannot approve proposal based on simulated/caller-provided metrics. Live warehouse data is required to mutate Production.',
             dataSource: proposal.metadata?.dataSource || 'unknown',
@@ -646,8 +614,7 @@ export function createApp(deps = {}) {
       }
 
       const decided = await approvalEngine.decideApproval(id, normalizedDecision, reviewer, reason);
-      // Redact env keys from response
-      res.json(redactProposal(decided, cfg));
+      res.json(redactCredentials(decided, cfg));
     } catch (err) {
       if (err.message.includes('not found')) {
         return res.status(404).json({ error: err.message });

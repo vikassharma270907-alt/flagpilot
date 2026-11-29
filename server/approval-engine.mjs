@@ -10,14 +10,40 @@ import path from 'node:path';
 
 const VALID_DECISIONS = ['approve', 'reject'];
 
+// ── Atomic JSON file writer (tmp + rename) ───────────────
+function atomicWriteJsonSync(filePath, data) {
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  const content = JSON.stringify(data, null, 2) + '\n';
+  fs.writeFileSync(tmpPath, content, 'utf-8');
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+      fs.renameSync(tmpPath, filePath);
+    } catch (e2) {
+      if (fs.existsSync(tmpPath)) {
+        try { fs.unlinkSync(tmpPath); } catch (_) {}
+      }
+      throw e2;
+    }
+  }
+}
+
 // ── Append-only JSON array audit log writer ──────────────
 function readAuditLog(dataDir) {
   const logPath = path.join(dataDir, 'audit-log.json');
   if (!fs.existsSync(logPath)) return [];
   const raw = fs.readFileSync(logPath, 'utf-8').trim();
   if (!raw) return [];
-  const parsed = JSON.parse(raw);
-  return Array.isArray(parsed) ? parsed : [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
 }
 
 function appendAuditLog(dataDir, entry) {
@@ -25,11 +51,12 @@ function appendAuditLog(dataDir, entry) {
   const existing = readAuditLog(dataDir);
   const nextEntry = Object.freeze({
     seq: existing.length + 1,
+    operationId: entry.operationId || randomUUID(),
     ...entry,
     timestamp: new Date().toISOString(),
   });
   const nextLog = [...existing, nextEntry];
-  fs.writeFileSync(logPath, JSON.stringify(nextLog, null, 2) + '\n', 'utf-8');
+  atomicWriteJsonSync(logPath, nextLog);
   return nextEntry;
 }
 
@@ -39,12 +66,17 @@ function readProposals(dataDir) {
   if (!fs.existsSync(filePath)) return [];
   const raw = fs.readFileSync(filePath, 'utf-8').trim();
   if (!raw) return [];
-  return JSON.parse(raw);
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
 }
 
 function writeProposals(dataDir, proposals) {
   const filePath = path.join(dataDir, 'approvals.json');
-  fs.writeFileSync(filePath, JSON.stringify(proposals, null, 2) + '\n', 'utf-8');
+  atomicWriteJsonSync(filePath, proposals);
 }
 
 // ── Factory: creates a scoped approval engine ────────────
@@ -54,18 +86,32 @@ export function createApprovalEngine(dataDir, { executor } = {}) {
     fs.mkdirSync(resolvedDir, { recursive: true });
   }
 
+  // Per-instance async lock/mutex serializing proposal operations
+  let lockChain = Promise.resolve();
+
+  function withLock(fn) {
+    const next = lockChain.then(
+      () => fn(),
+      () => fn()
+    );
+    lockChain = next.catch(() => {});
+    return next;
+  }
+
   return {
     /**
      * Create a new PENDING proposal. Never executes any mutation.
+     * Synchronously prepares and writes proposal, while serializing with lockChain.
      */
     createProposal({ action, command, rollbackCommand, analysis, metadata }) {
       if (!action || !command || !rollbackCommand) {
         throw new Error('Proposal requires action, command, and rollbackCommand');
       }
 
-      const proposals = readProposals(resolvedDir);
+      const operationId = randomUUID();
       const proposal = Object.freeze({
         id: randomUUID(),
+        operationId,
         action,
         command,
         rollbackCommand,
@@ -81,17 +127,23 @@ export function createApprovalEngine(dataDir, { executor } = {}) {
         executionError: null,
       });
 
+      const proposals = readProposals(resolvedDir);
       writeProposals(resolvedDir, [...proposals, { ...proposal }]);
 
-      appendAuditLog(resolvedDir, {
-        event: 'PROPOSAL_CREATED',
-        proposalId: proposal.id,
-        action: proposal.action,
-        command: proposal.command,
-        rollbackCommand: proposal.rollbackCommand,
-      });
+      try {
+        appendAuditLog(resolvedDir, {
+          event: 'PROPOSAL_CREATED',
+          proposalId: proposal.id,
+          operationId: proposal.operationId,
+          action: proposal.action,
+          command: proposal.command,
+          rollbackCommand: proposal.rollbackCommand,
+        });
+      } catch (_) {}
 
-      return { ...proposal };
+      const promise = withLock(async () => ({ ...proposal }));
+      Object.assign(promise, proposal);
+      return promise;
     },
 
     /**
@@ -99,69 +151,114 @@ export function createApprovalEngine(dataDir, { executor } = {}) {
      * Mutations execute ONLY inside this function when decision === 'approve' and status === 'PENDING'.
      */
     async decideApproval(id, decision, reviewer, reason = null, options = {}) {
-      if (!VALID_DECISIONS.includes(decision)) {
-        throw new Error(`Invalid decision "${decision}". Must be one of: ${VALID_DECISIONS.join(', ')}`);
-      }
-      if (!reviewer || typeof reviewer !== 'string' || !reviewer.trim()) {
-        throw new Error('Reviewer identity is required');
-      }
+      return withLock(async () => {
+        if (!VALID_DECISIONS.includes(decision)) {
+          throw new Error(`Invalid decision "${decision}". Must be one of: ${VALID_DECISIONS.join(', ')}`);
+        }
+        if (!reviewer || typeof reviewer !== 'string' || !reviewer.trim()) {
+          throw new Error('Reviewer identity is required');
+        }
 
-      const proposals = readProposals(resolvedDir);
-      const idx = proposals.findIndex((p) => p.id === id);
-      if (idx === -1) {
-        throw new Error(`Proposal "${id}" not found`);
-      }
-      if (proposals[idx].status !== 'PENDING') {
-        throw new Error(`Proposal "${id}" is ${proposals[idx].status}, not PENDING`);
-      }
+        const proposals = readProposals(resolvedDir);
+        const idx = proposals.findIndex((p) => p.id === id);
+        if (idx === -1) {
+          throw new Error(`Proposal "${id}" not found`);
+        }
+        if (proposals[idx].status !== 'PENDING') {
+          throw new Error(`Proposal "${id}" is ${proposals[idx].status}, not PENDING`);
+        }
 
-      const now = new Date().toISOString();
-      if (decision === 'reject') {
-        const rejected = {
+        const now = new Date().toISOString();
+        if (decision === 'reject') {
+          const rejected = {
+            ...proposals[idx],
+            status: 'REJECTED',
+            reviewer: reviewer.trim(),
+            reviewerReason: reason || null,
+            decidedAt: now,
+          };
+          const updatedList = proposals.map((p, i) => (p.id === id ? rejected : p));
+          writeProposals(resolvedDir, updatedList);
+
+          try {
+            appendAuditLog(resolvedDir, {
+              event: 'PROPOSAL_REJECTED',
+              proposalId: id,
+              operationId: rejected.operationId || randomUUID(),
+              reviewer: reviewer.trim(),
+              reason: reason || null,
+            });
+          } catch (auditErr) {
+            rejected.auditWarning = `Audit log write failed: ${auditErr.message}`;
+          }
+
+          return { ...rejected };
+        }
+
+        // decision === 'approve'
+        const approved = {
           ...proposals[idx],
-          status: 'REJECTED',
+          status: 'APPROVED',
           reviewer: reviewer.trim(),
           reviewerReason: reason || null,
           decidedAt: now,
         };
-        const updatedList = proposals.map((p, i) => (i === idx ? rejected : p));
+        let updatedList = proposals.map((p, i) => (p.id === id ? approved : p));
         writeProposals(resolvedDir, updatedList);
 
-        appendAuditLog(resolvedDir, {
-          event: 'PROPOSAL_REJECTED',
-          proposalId: id,
-          reviewer: reviewer.trim(),
-          reason: reason || null,
-        });
+        try {
+          appendAuditLog(resolvedDir, {
+            event: 'PROPOSAL_APPROVED',
+            proposalId: id,
+            operationId: approved.operationId || randomUUID(),
+            reviewer: reviewer.trim(),
+            reason: reason || null,
+          });
+        } catch (auditErr) {
+          approved.auditWarning = `Audit log write failed: ${auditErr.message}`;
+        }
 
-        return { ...rejected };
-      }
+        const activeExecutor = options.executor || executor;
+        if (typeof activeExecutor !== 'function') {
+          return { ...approved };
+        }
 
-      // decision === 'approve'
-      const approved = {
-        ...proposals[idx],
-        status: 'APPROVED',
-        reviewer: reviewer.trim(),
-        reviewerReason: reason || null,
-        decidedAt: now,
-      };
-      let updatedList = proposals.map((p, i) => (i === idx ? approved : p));
-      writeProposals(resolvedDir, updatedList);
+        let execResult = null;
+        let execFailed = false;
+        let execErrorMsg = null;
 
-      appendAuditLog(resolvedDir, {
-        event: 'PROPOSAL_APPROVED',
-        proposalId: id,
-        reviewer: reviewer.trim(),
-        reason: reason || null,
-      });
+        try {
+          execResult = await activeExecutor({ ...approved });
+        } catch (err) {
+          execFailed = true;
+          execErrorMsg = err?.message || String(err);
+        }
 
-      const activeExecutor = options.executor || executor;
-      if (typeof activeExecutor !== 'function') {
-        return { ...approved };
-      }
+        if (execFailed) {
+          const failed = {
+            ...approved,
+            status: 'FAILED',
+            executedAt: new Date().toISOString(),
+            executionError: execErrorMsg,
+          };
+          updatedList = readProposals(resolvedDir).map((p, i) => (p.id === id ? failed : p));
+          writeProposals(resolvedDir, updatedList);
 
-      try {
-        const execResult = await activeExecutor({ ...approved });
+          try {
+            appendAuditLog(resolvedDir, {
+              event: 'PROPOSAL_FAILED',
+              proposalId: id,
+              operationId: failed.operationId || randomUUID(),
+              reviewer: reviewer.trim(),
+              error: execErrorMsg,
+            });
+          } catch (auditErr) {
+            failed.auditWarning = `Audit log write failed: ${auditErr.message}`;
+          }
+
+          return { ...failed };
+        }
+
         const executed = {
           ...approved,
           status: 'EXECUTED',
@@ -169,66 +266,65 @@ export function createApprovalEngine(dataDir, { executor } = {}) {
           executionResult: execResult ?? { ok: true },
           executionError: null,
         };
-        updatedList = readProposals(resolvedDir).map((p, i) => (i === idx ? executed : p));
+        updatedList = readProposals(resolvedDir).map((p, i) => (p.id === id ? executed : p));
         writeProposals(resolvedDir, updatedList);
 
-        appendAuditLog(resolvedDir, {
-          event: 'PROPOSAL_EXECUTED',
-          proposalId: id,
-          reviewer: reviewer.trim(),
-          command: approved.command,
-          result: execResult ?? { ok: true },
-        });
+        try {
+          appendAuditLog(resolvedDir, {
+            event: 'PROPOSAL_EXECUTED',
+            proposalId: id,
+            operationId: executed.operationId || randomUUID(),
+            reviewer: reviewer.trim(),
+            command: approved.command,
+            result: execResult ?? { ok: true },
+          });
+        } catch (auditErr) {
+          // Execution succeeded on Flagsmith! Never overwrite status to FAILED.
+          executed.auditWarning = `Audit log write failed: ${auditErr.message}`;
+          const fallbackList = readProposals(resolvedDir).map((p, i) => (p.id === id ? executed : p));
+          try {
+            writeProposals(resolvedDir, fallbackList);
+          } catch (_) {}
+        }
 
         return { ...executed };
-      } catch (err) {
-        const failed = {
-          ...approved,
-          status: 'FAILED',
-          executedAt: new Date().toISOString(),
-          executionError: err.message,
-        };
-        updatedList = readProposals(resolvedDir).map((p, i) => (i === idx ? failed : p));
-        writeProposals(resolvedDir, updatedList);
-
-        appendAuditLog(resolvedDir, {
-          event: 'PROPOSAL_FAILED',
-          proposalId: id,
-          reviewer: reviewer.trim(),
-          error: err.message,
-        });
-
-        return { ...failed };
-      }
+      });
     },
 
     /**
      * Explicit post-approval execution status update when external executor is used.
      */
-    markExecuted(id, success, error = null) {
-      const proposals = readProposals(resolvedDir);
-      const idx = proposals.findIndex((p) => p.id === id);
-      if (idx === -1) throw new Error(`Proposal "${id}" not found`);
-      if (proposals[idx].status !== 'APPROVED') {
-        throw new Error(`Proposal "${id}" is ${proposals[idx].status}, not APPROVED — cannot execute`);
-      }
+    async markExecuted(id, success, error = null) {
+      return withLock(async () => {
+        const proposals = readProposals(resolvedDir);
+        const idx = proposals.findIndex((p) => p.id === id);
+        if (idx === -1) throw new Error(`Proposal "${id}" not found`);
+        if (proposals[idx].status !== 'APPROVED') {
+          throw new Error(`Proposal "${id}" is ${proposals[idx].status}, not APPROVED — cannot execute`);
+        }
 
-      const newStatus = success ? 'EXECUTED' : 'FAILED';
-      const updated = {
-        ...proposals[idx],
-        status: newStatus,
-        executedAt: new Date().toISOString(),
-        executionError: error || null,
-      };
-      writeProposals(resolvedDir, proposals.map((p, i) => (i === idx ? updated : p)));
+        const newStatus = success ? 'EXECUTED' : 'FAILED';
+        const updated = {
+          ...proposals[idx],
+          status: newStatus,
+          executedAt: new Date().toISOString(),
+          executionError: error || null,
+        };
+        writeProposals(resolvedDir, proposals.map((p, i) => (p.id === id ? updated : p)));
 
-      appendAuditLog(resolvedDir, {
-        event: `PROPOSAL_${newStatus}`,
-        proposalId: id,
-        error: error || null,
+        try {
+          appendAuditLog(resolvedDir, {
+            event: `PROPOSAL_${newStatus}`,
+            proposalId: id,
+            operationId: updated.operationId || randomUUID(),
+            error: error || null,
+          });
+        } catch (auditErr) {
+          updated.auditWarning = `Audit log write failed: ${auditErr.message}`;
+        }
+
+        return { ...updated };
       });
-
-      return { ...updated };
     },
 
     getProposals() {

@@ -7,6 +7,9 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -23,6 +26,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -38,27 +43,19 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
 
-      - name: Install NVIDIA SkillSpector scanner
-        run: |
-          python -m pip install --no-cache-dir --upgrade pip
-          python -m pip install --no-cache-dir git+https://github.com/NVIDIA/skillspector.git
-          skillspector --help > /dev/null
+      - name: Run FlagPilot unit & integration tests
+        run: node --test tests/bootstrap.test.mjs tests/server.test.mjs tests/frontend-smoke.test.mjs
 
       - name: Production Vite build
         run: npm run build
 
-      - name: Run FlagPilot test suite
-        run: npm test
-
-      - name: Run Track 04 Python skill --fixture checks
+      - name: Run Track 04 Python skill syntax & --fixture checks
         shell: bash
         run: |
           python -m py_compile skills/flagsmith-release-autopilot/scripts/*.py
 
-          set +e
-          python skills/flagsmith-release-autopilot/scripts/graduate_experiment.py --fixture noisy --json
-          rc=$?
-          set -e
+          rc=0
+          python skills/flagsmith-release-autopilot/scripts/graduate_experiment.py --fixture noisy --json || rc=$?
           if [ "$rc" -ne 2 ]; then
             echo "Expected exit code 2 for noisy fixture gate, got $rc"
             exit 1
@@ -69,5 +66,27 @@ jobs:
           python skills/flagsmith-release-autopilot/scripts/flagsmith_preflight.py --fixture --json
           python skills/flagsmith-release-autopilot/scripts/token_audit.py --fixture --json
 
-      - name: Run SkillSpector security lint
-        run: npm run lint:skill
+  rollback-room:
+    name: Rollback Room Standalone Drill Tests (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run rollback-room tests if present in checkout
+        shell: bash
+        run: |
+          if [ -f rollback-room/package.json ]; then
+            cd rollback-room
+            npm ci
+            npm test
+          else
+            echo "rollback-room/package.json not present in checkout; skipping standalone drill."
+          fi

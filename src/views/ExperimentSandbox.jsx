@@ -12,7 +12,7 @@ import {
   FlaskConical,
   RotateCcw,
 } from 'lucide-react';
-import flagsmith from '@flagsmith/flagsmith';
+import flagsmith, { FlagSource } from '@flagsmith/flagsmith';
 import BayesianChart from '../components/BayesianChart.jsx';
 import {
   fetchExperimentSummary,
@@ -26,6 +26,33 @@ let flagsmithInitKey = null;
 
 function generateSessionId() {
   return `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+const SESSION_KEY = 'flagpilot-experiment-session';
+const CONVERSION_KEY = 'flagpilot-experiment-conversion';
+const CONTROL = 'control_static_docs';
+const VARIANT = 'variant_interactive_runner';
+
+function readSessionValue(key) {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionValue(key, value) {
+  try {
+    window.sessionStorage.setItem(key, value);
+  } catch {
+    // The drill also works when browser storage is disabled.
+  }
+}
+
+function initialSessionId() {
+  const id = readSessionValue(SESSION_KEY) || generateSessionId();
+  writeSessionValue(SESSION_KEY, id);
+  return id;
 }
 
 function resolveFeatureState(enabled, rawValue) {
@@ -57,7 +84,7 @@ function evaluateRunnerFlags(currentMode, currentTraits) {
 }
 
 export default function ExperimentSandbox({ health, connected, onProposeGraduation }) {
-  const [sessionId, setSessionId] = useState(() => generateSessionId());
+  const [sessionId, setSessionId] = useState(initialSessionId);
   const [flagsmithReady, setFlagsmithReady] = useState(false);
   const [flagMode, setFlagMode] = useState(null);
   const [exposed, setExposed] = useState(false);
@@ -72,6 +99,9 @@ export default function ExperimentSandbox({ health, connected, onProposeGraduati
   const [simLoading, setSimLoading] = useState(false);
   const [isPreviewOverride, setIsPreviewOverride] = useState(false);
   const [trackingError, setTrackingError] = useState(null);
+  const [conversionQueued, setConversionQueued] = useState(false);
+  const [evaluationPending, setEvaluationPending] = useState(false);
+  const evaluationPendingRef = useRef(false);
   const conversionFiredRef = useRef(false);
   const copyTimerRef = useRef(null);
 
@@ -165,56 +195,60 @@ export default function ExperimentSandbox({ health, connected, onProposeGraduati
 
   // Strict exposure hygiene: identify FIRST, then evaluate onboarding_experience_mode ONLY on click
   const startExposure = useCallback(async () => {
+    if (evaluationPendingRef.current) return;
+    evaluationPendingRef.current = true;
+    setEvaluationPending(true);
     setEvalStart(Date.now());
     setEvalDone(false);
     setElapsedMs(null);
     setLiveEvalResult(null);
     setIsPreviewOverride(false);
     setTrackingError(null);
-    conversionFiredRef.current = false;
+    setConversionQueued(false);
+    conversionFiredRef.current = readSessionValue(CONVERSION_KEY) === sessionId;
 
-    if (flagsmithReady) {
-      try {
-        await flagsmith.identify(sessionId, {
-          plan: traits.plan,
-          beta: String(traits.beta),
-        });
-        const enabled = flagsmith.hasFeature('onboarding_experience_mode', { fallback: true });
-        const expFlag = flagsmith.getExperimentFlag('onboarding_experience_mode') ?? null;
-        const resolvedMode = enabled
-          ? expFlag?.value || expFlag?.variant || 'control_static_docs'
-          : 'control_static_docs';
-        setFlagMode(resolvedMode);
-        setExposureInfo({
-          source: 'flagsmith-sdk',
-          enabled,
-          inExperiment: Boolean(expFlag?.experiment?.inExperiment),
-          experimentName: expFlag?.experiment?.name || 'Quickstart Sandbox vs Static Docs',
-        });
-        setLiveEvalResult(evaluateRunnerFlags(resolvedMode, traits));
-        setExposed(true);
-        return;
-      } catch {
-        // Fall through to local preview fallback
+    try {
+      if (flagsmithReady) {
+        try {
+          await flagsmith.identify(sessionId, {
+            plan: traits.plan,
+            beta: String(traits.beta),
+          }, true);
+          if (flagsmith.loadingState.source !== FlagSource.SERVER || flagsmith.loadingState.error) {
+            throw new Error('Flagsmith did not return server flags');
+          }
+          const assignedFlag = flagsmith.getAllFlags()?.onboarding_experience_mode;
+          const knownValue = assignedFlag?.value === CONTROL || assignedFlag?.value === VARIANT;
+          const expFlag = knownValue
+            ? flagsmith.getExperimentFlag('onboarding_experience_mode') ?? null
+            : null;
+          const resolvedMode = expFlag?.enabled && expFlag.value === VARIANT ? VARIANT : CONTROL;
+          setFlagMode(resolvedMode);
+          setExposureInfo({
+            source: 'flagsmith-sdk',
+            inExperiment: Boolean(expFlag?.enabled && expFlag.experiment?.inExperiment),
+          });
+          setLiveEvalResult(evaluateRunnerFlags(resolvedMode, traits));
+          setExposed(true);
+          return;
+        } catch {
+          // Fall back to an unmeasured preview.
+        }
       }
-    }
 
-    const fallbackMode =
-      sessionId.charCodeAt(sessionId.length - 1) % 2 === 0
-        ? 'variant_interactive_runner'
-        : 'control_static_docs';
-    setFlagMode(fallbackMode);
-    setExposureInfo({
-      source: 'local-fallback',
-      enabled: true,
-      inExperiment: true,
-      experimentName: 'Quickstart Sandbox vs Static Docs',
-    });
-    setExposed(true);
+      setFlagMode(sessionId.charCodeAt(sessionId.length - 1) % 2 === 0 ? VARIANT : CONTROL);
+      setExposureInfo({ source: 'local-fallback', inExperiment: false });
+      setExposed(true);
+    } finally {
+      evaluationPendingRef.current = false;
+      setEvaluationPending(false);
+    }
   }, [flagsmithReady, sessionId, traits]);
 
   const handleResetSession = useCallback(() => {
-    setSessionId(generateSessionId());
+    const id = generateSessionId();
+    writeSessionValue(SESSION_KEY, id);
+    setSessionId(id);
     setExposed(false);
     setFlagMode(null);
     setExposureInfo(null);
@@ -224,6 +258,7 @@ export default function ExperimentSandbox({ health, connected, onProposeGraduati
     setLiveEvalResult(null);
     setIsPreviewOverride(false);
     setTrackingError(null);
+    setConversionQueued(false);
     conversionFiredRef.current = false;
   }, []);
 
@@ -239,58 +274,48 @@ export default function ExperimentSandbox({ health, connected, onProposeGraduati
       .catch(() => {});
   }, []);
 
-  const fireConversionEvent = useCallback(
-    async (ms, { syncTraits = true } = {}) => {
-      if (isPreviewOverride) return; // Preview mode — conversion telemetry paused
-      if (evalDone || conversionFiredRef.current) return; // Prevent duplicate conversion once evalDone === true
-      if (flagsmithReady) {
-        try {
-          if (syncTraits) {
-            await flagsmith.setTraits({
-              plan: traits.plan,
-              beta: String(traits.beta),
-            });
-          }
-          flagsmith.trackEvent('first_eval_success', {
-            value: ms,
-            traits: {
-              plan: traits.plan,
-              beta: String(traits.beta),
-            },
-            metadata: {
-              arm: flagMode || 'unknown',
-            },
-          });
-          await flagsmith.flushEvents();
-          conversionFiredRef.current = true;
-          setTrackingError(null);
-        } catch (err) {
-          setTrackingError(`Tracking/flush failed: ${err.message || 'unknown error'}`);
+  const handleEvaluation = useCallback(async (runWithTraits) => {
+    if (evalDone || evaluationPendingRef.current) return;
+    evaluationPendingRef.current = true;
+    setEvaluationPending(true);
+    setTrackingError(null);
+    const canTrack = flagsmithReady && exposureInfo?.inExperiment && !isPreviewOverride;
+
+    try {
+      const sdkTraits = { plan: traits.plan, beta: String(traits.beta) };
+      if (runWithTraits && flagsmithReady && exposureInfo?.source === 'flagsmith-sdk') {
+        await flagsmith.identify(sessionId, sdkTraits, true);
+        if (flagsmith.loadingState.source !== FlagSource.SERVER || flagsmith.loadingState.error) {
+          throw new Error('Flagsmith did not return flags for the selected traits');
         }
       }
-    },
-    [flagsmithReady, traits, flagMode, isPreviewOverride, evalDone]
-  );
 
-  const handleRunInteractiveEval = useCallback(async () => {
-    const start = evalStart || Date.now();
-    const duration = Math.max(12, Date.now() - start);
+      const duration = Date.now() - (evalStart ?? Date.now());
+      if (runWithTraits) setLiveEvalResult(evaluateRunnerFlags(flagMode, traits));
+      setElapsedMs(duration);
+      setEvalDone(true);
 
-    const evaluated = evaluateRunnerFlags(flagMode || 'variant_interactive_runner', traits);
-
-    await fireConversionEvent(duration, { syncTraits: true });
-    setLiveEvalResult(evaluated);
-    setElapsedMs(duration);
-    setEvalDone(true);
-  }, [evalStart, flagMode, traits, fireConversionEvent]);
-
-  const handleControlVerify = useCallback(async () => {
-    const start = evalStart || Date.now();
-    const duration = Math.max(45, Date.now() - start);
-    await fireConversionEvent(duration, { syncTraits: true });
-    setElapsedMs(duration);
-    setEvalDone(true);
-  }, [evalStart, fireConversionEvent]);
+      if (canTrack && !conversionFiredRef.current) {
+        flagsmith.trackEvent('first_eval_success', {
+          identifier: sessionId,
+          value: duration,
+          traits: sdkTraits,
+          metadata: { arm: flagMode },
+        });
+        conversionFiredRef.current = true;
+        writeSessionValue(CONVERSION_KEY, sessionId);
+        setConversionQueued(true);
+        await flagsmith.flushEvents();
+      } else {
+        setConversionQueued(Boolean(canTrack && conversionFiredRef.current));
+      }
+    } catch (err) {
+      setTrackingError(err.message || 'The evaluation could not be completed');
+    } finally {
+      evaluationPendingRef.current = false;
+      setEvaluationPending(false);
+    }
+  }, [evalDone, evalStart, exposureInfo, flagMode, flagsmithReady, isPreviewOverride, sessionId, traits]);
 
   const handleSimulate = useCallback(async (phase) => {
     setSimLoading(true);
@@ -324,13 +349,17 @@ await flagsmith.init({
   environmentID: '${health?.devEnvKey || '<dev-environment-key>'}',
   api: '${health?.flagsmithUrl || 'http://localhost:8200'}/api/v1/',
   enableEvents: true,
+  eventProcessorConfig: {
+    eventsApiUrl: '${health?.flagsmithUrl || 'http://localhost:8200'}/api/',
+  },
 });
 
-await flagsmith.identify('${sessionId}');
+await flagsmith.identify('${sessionId}', {}, true);
 if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
   const flag = flagsmith.getExperimentFlag('onboarding_experience_mode') ?? null;
   console.log('Variant:', flag?.value);
-}`;
+}
+await flagsmith.flushEvents();`;
 
   return (
     <div className="space-y-6 max-w-5xl">
@@ -362,6 +391,7 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
             <button
               type="button"
               onClick={handleResetSession}
+              disabled={evaluationPending}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs text-[#CBD5E1] bg-[#1A1E2F] border border-[rgba(148,163,184,0.14)] hover:bg-[#1A1E2F]/80 transition-colors"
             >
               <RotateCcw size={13} strokeWidth={1.5} />
@@ -389,6 +419,7 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
           <button
             type="button"
             onClick={startExposure}
+            disabled={evaluationPending}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[#16A34A] text-[#020617] text-sm font-semibold hover:bg-[#22C55E] transition-colors"
           >
             <Play size={16} strokeWidth={1.5} />
@@ -412,7 +443,8 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
               <span className="text-[#94A3B8]">Preview arm:</span>
               <button
                 type="button"
-                aria-pressed={flagMode === 'control_static_docs'}
+                aria-pressed={flagMode === CONTROL}
+                disabled={evaluationPending}
                 onClick={() => {
                   setFlagMode('control_static_docs');
                   setIsPreviewOverride(true);
@@ -428,7 +460,8 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
               </button>
               <button
                 type="button"
-                aria-pressed={flagMode === 'variant_interactive_runner'}
+                aria-pressed={flagMode === VARIANT}
+                disabled={evaluationPending}
                 onClick={() => {
                   setFlagMode('variant_interactive_runner');
                   setIsPreviewOverride(true);
@@ -494,7 +527,8 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
               {!evalDone ? (
                 <button
                   type="button"
-                  onClick={handleControlVerify}
+                  onClick={() => handleEvaluation(false)}
+                  disabled={evaluationPending}
                   className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-[#1A1E2F] text-xs font-medium text-[#F8FAFC] border border-[rgba(148,163,184,0.14)] hover:bg-[#1A1E2F]/80 transition-colors"
                 >
                   <Check size={14} strokeWidth={1.5} />
@@ -503,7 +537,9 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
               ) : (
                 <div className="p-3 rounded-lg bg-[#16A34A]/10 text-xs text-[#16A34A] flex items-center gap-2 font-mono tabular-nums">
                   <Check size={14} strokeWidth={1.5} className="shrink-0" />
-                  first_eval_success recorded ({elapsedMs}ms)
+                  {conversionQueued
+                    ? `first_eval_success queued (${elapsedMs}ms)`
+                    : `Verification complete (${elapsedMs}ms) · no experiment event`}
                 </div>
               )}
             </div>
@@ -529,6 +565,7 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
                   <button
                     type="button"
                     aria-pressed={traits.plan === 'pro'}
+                    disabled={evaluationPending}
                     onClick={() =>
                       setTraits((t) => ({ ...t, plan: t.plan === 'free' ? 'pro' : 'free' }))
                     }
@@ -550,6 +587,7 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
                   <button
                     type="button"
                     aria-pressed={traits.beta}
+                    disabled={evaluationPending}
                     onClick={() => setTraits((t) => ({ ...t, beta: !t.beta }))}
                     className="inline-flex items-center gap-1.5 text-xs font-mono"
                   >
@@ -603,11 +641,14 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
-                  onClick={handleRunInteractiveEval}
+                  onClick={() => handleEvaluation(true)}
+                  disabled={evaluationPending || evalDone}
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[#16A34A] text-[#020617] text-sm font-semibold hover:bg-[#22C55E] transition-colors"
                 >
                   <Play size={16} strokeWidth={1.5} />
-                  Evaluate flags and track conversion
+                  {exposureInfo?.inExperiment && !isPreviewOverride
+                    ? 'Evaluate flags and track conversion'
+                    : 'Evaluate flags'}
                 </button>
               </div>
 
@@ -616,8 +657,9 @@ if (flagsmith.hasFeature('onboarding_experience_mode', { fallback: true })) {
                   <div className="p-3 rounded-lg bg-[#16A34A]/10 text-xs text-[#16A34A] flex items-center gap-2 font-mono tabular-nums">
                     <Check size={14} strokeWidth={1.5} className="shrink-0" />
                     <span>
-                      Event first_eval_success emitted in {elapsedMs}ms (plan={traits.plan}, beta=
-                      {String(traits.beta)})
+                      {conversionQueued
+                        ? `first_eval_success queued (${elapsedMs}ms)`
+                        : `Evaluation complete (${elapsedMs}ms) · no experiment event`}
                     </span>
                   </div>
                   {liveEvalResult && (

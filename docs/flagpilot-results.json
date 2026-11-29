@@ -1,0 +1,44 @@
+{
+  "source": "Flagsmith Experimentation 2.295.2 native API",
+  "experiment": "Quickstart Sandbox vs Static Docs",
+  "environment": "Development (self-hosted local demo)",
+  "traffic": "synthetic",
+  "provenance": {
+    "method": "Aggregate query of stored experiment exposure events in the Development run through the snapshot cutoff, matching the simulator naming format",
+    "simulatorIdentifierPattern": "^persona_(early|converged)_[0-9]+_[0-9]+$",
+    "syntheticExposureIdentities": 440,
+    "otherExposureIdentities": 0
+  },
+  "interpretation": "Synthetic experiment demonstrates instrumentation and rollout decision mechanics. The measured lift quantifies simulator behavior.",
+  "flag": "onboarding_experience_mode",
+  "metric": "first_eval_success",
+  "asOf": "2026-11-29T13:46:49.845966Z",
+  "final": false,
+  "exposures": 440,
+  "conversions": 170,
+  "groups": [
+    {
+      "variant": "static_docs",
+      "nativeVariant": "control",
+      "exposures": 213,
+      "conversions": 58,
+      "conversionRate": 0.27230046948356806
+    },
+    {
+      "variant": "interactive_runner",
+      "nativeVariant": "variant_interactive_runner",
+      "exposures": 227,
+      "conversions": 112,
+      "conversionRate": 0.4933920704845815
+    }
+  ],
+  "interactiveRunnerVsControl": {
+    "relativeLift": 0.8119398450554459,
+    "percentagePointLift": 22.109160100101345,
+    "relativeCredibleInterval95": [
+      0.3468770645121579,
+      1.277002625598734
+    ],
+    "winProbability": 0.9996890114538727
+  }
+}

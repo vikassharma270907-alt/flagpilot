@@ -491,6 +491,8 @@ describe('http-endpoints', async () => {
 
   it('enforces human approval gate across /api/agent/analyze and /api/approvals/:id/decide', async () => {
     const client = buildMockFlagsmithClient();
+    const prodEnvKey = 'mock-secret-prod-environment';
+    client.getConfig = () => ({ prodEnvKey });
     const app = createApp({ flagsmithClient: client, dataDir: tempDir, workspaceRoot: ROOT });
 
     const invalid = await fetchLocal(app, 'POST', '/api/agent/analyze', { workflow: 'unknown' });
@@ -529,6 +531,8 @@ describe('http-endpoints', async () => {
     const auditRes = await fetchLocal(app, 'GET', '/api/approvals/audit');
     assert.equal(auditRes.status, 200);
     assert.ok(auditRes.body.length >= 3);
+    assert.ok(auditRes.body.some(entry => entry.command?.includes('<PROD_ENV_KEY>')));
+    assert.ok(!JSON.stringify(auditRes.body).includes(prodEnvKey));
   });
 
   it('enforces Bayesian gate + human approval gate on graduate_experiment over HTTP', async () => {
@@ -558,6 +562,13 @@ describe('http-endpoints', async () => {
     assert.equal(readyRes.body.proposal.status, 'PENDING');
     assert.equal(client.calls.rolledOut.length, 0);
 
+    const previewApproval = await fetchLocal(app, 'POST', `/api/approvals/${readyRes.body.proposal.id}/decide`, {
+      decision: 'approve',
+      reviewer: 'release-mgr',
+    });
+    assert.equal(previewApproval.status, 409);
+    assert.equal(client.calls.rolledOut.length, 0);
+
     // Rejecting first proposal leaves Flagsmith untouched
     const rejectRes = await fetchLocal(app, 'POST', `/api/approvals/${readyRes.body.proposal.id}/decide`, {
       decision: 'rejected',
@@ -567,6 +578,55 @@ describe('http-endpoints', async () => {
     assert.equal(rejectRes.status, 200);
     assert.equal(rejectRes.body.status, 'REJECTED');
     assert.equal(client.calls.rolledOut.length, 0);
+  });
+
+  it('keeps caller-provided and cross-feature results out of live approvals', async () => {
+    const client = buildMockFlagsmithClient();
+    const app = createApp({ flagsmithClient: client, dataDir: tempDir, workspaceRoot: ROOT });
+    for (const input of [
+      { metrics: { source: 'live', winProbability: 0.99, credibleInterval: { lower: 0.08, upper: 0.25 }, liftPercent: 30 } },
+      { experiment: 'some_other_flag' },
+      { winningVariant: 'untested_variant' },
+    ]) {
+      const analysis = await fetchLocal(app, 'POST', '/api/agent/analyze', {
+        workflow: 'graduate_experiment', ...input,
+      });
+      assert.equal(analysis.status, 200);
+      assert.equal(analysis.body.proposal.metadata.previewOnly, true);
+      const approval = await fetchLocal(app, 'POST', `/api/approvals/${analysis.body.proposal.id}/decide`, {
+        decision: 'approve', reviewer: 'release-mgr',
+      });
+      assert.equal(approval.status, 409);
+    }
+    assert.equal(client.calls.rolledOut.length, 0);
+  });
+
+  it('requires valid current warehouse results at analysis and execution time', async () => {
+    const client = buildMockFlagsmithClient();
+    let lower = NaN;
+    client.getExperimentSummary = async () => ({
+      source: 'live',
+      metrics: { source: 'live', winProbability: 0.99, credibleInterval: { lower, upper: 0.25 }, liftPercent: 30 },
+    });
+    const app = createApp({ flagsmithClient: client, dataDir: tempDir, workspaceRoot: ROOT });
+    const analyze = () => fetchLocal(app, 'POST', '/api/agent/analyze', { workflow: 'graduate_experiment' });
+    const approve = id => fetchLocal(app, 'POST', `/api/approvals/${id}/decide`, {
+      decision: 'approve', reviewer: 'release-mgr',
+    });
+
+    assert.equal((await analyze()).body.blockedBySafetyGate, true);
+    lower = 0.08;
+    const staleProposal = (await analyze()).body.proposal;
+    assert.equal(staleProposal.metadata.previewOnly, false);
+    lower = -0.01;
+    assert.equal((await approve(staleProposal.id)).body.status, 'FAILED');
+    assert.equal(client.calls.rolledOut.length, 0);
+
+    lower = 0.08;
+    const currentProposal = (await analyze()).body.proposal;
+    assert.equal((await approve(currentProposal.id)).body.status, 'EXECUTED');
+    assert.equal((await approve(currentProposal.id)).status, 409);
+    assert.equal(client.calls.rolledOut.length, 1);
   });
 
   it('serves /api/skill/audit with real token_audit.py >85% reduction metrics', async () => {
@@ -579,9 +639,6 @@ describe('http-endpoints', async () => {
     });
 
     const auditRes = await fetchLocal(app, 'GET', '/api/skill/audit');
-    if (!auditRes.body.tokenComparison?.reduction) {
-      console.log('AUDIT RES DEBUG:', JSON.stringify(auditRes.body, null, 2));
-    }
     assert.equal(auditRes.status, 200);
     assert.equal(auditRes.body.skill, 'flagsmith-release-autopilot');
     assert.ok(auditRes.body.tokenComparison);

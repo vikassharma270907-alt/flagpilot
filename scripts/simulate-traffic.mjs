@@ -275,6 +275,96 @@ function authHeader(token) {
   return /^[0-9a-fA-F]{40}$/.test(token) ? `Token ${token}` : `Api-Key ${token}`;
 }
 
+const VALID_VARIANTS = new Set([
+  'control_static_docs',
+  'variant_interactive_runner',
+]);
+
+/**
+ * Strictly validates a Flagsmith /api/v1/identities/ response for
+ * onboarding_experience_mode. Throws with err.code on missing, disabled,
+ * unenrolled, or unknown variant responses instead of defaulting to control.
+ */
+export function parseFlagAssignment(identityData) {
+  const flags = Array.isArray(identityData?.flags) ? identityData.flags : [];
+  const flag = flags.find(
+    (f) => f?.feature?.name === 'onboarding_experience_mode',
+  );
+  if (!flag) {
+    const err = new Error(
+      'Feature "onboarding_experience_mode" missing from Flagsmith identity response',
+    );
+    err.code = 'MISSING_FLAG';
+    throw err;
+  }
+  if (flag.enabled !== true) {
+    const err = new Error(
+      'Feature "onboarding_experience_mode" is disabled for this identity',
+    );
+    err.code = 'FLAG_DISABLED';
+    throw err;
+  }
+  const val = flag.feature_state_value;
+  if (!VALID_VARIANTS.has(val)) {
+    const err = new Error(
+      `Unexpected feature_state_value "${String(val)}" for onboarding_experience_mode`,
+    );
+    err.code = 'INVALID_VARIANT';
+    throw err;
+  }
+  if (flag.metadata?.experiment?.in_experiment !== true) {
+    const err = new Error('Flagsmith did not enroll this identity in a running experiment');
+    err.code = 'UNENROLLED';
+    throw err;
+  }
+  return {
+    enrolled: true,
+    variant: val,
+    variantKey:
+      flag.variant ||
+      (val === 'variant_interactive_runner'
+        ? 'variant_interactive_runner'
+        : 'control'),
+  };
+}
+
+/**
+ * Accounts for /api/v1/events/ batch responses (both OK and non-OK HTTP status)
+ * so rejected events and failed batches are never silently dropped.
+ */
+export function applyEventBatchResponse(
+  state,
+  { batchIndex, batchSize, ok, status, data, errorText },
+) {
+  const rejectedItems = Array.isArray(data?.rejected) ? data.rejected : [];
+  const accepted = data?.accepted;
+  const complete = Number.isInteger(accepted) &&
+    accepted >= 0 && accepted + rejectedItems.length === batchSize;
+  if (ok && complete) {
+    state.acceptedTotal += accepted;
+    state.rejectedTotal += rejectedItems.length;
+    if (rejectedItems.length > 0) {
+      state.errors.push({
+        batchIndex,
+        status,
+        rejectedCount: rejectedItems.length,
+        rejected: rejectedItems.slice(0, 5),
+      });
+    }
+  } else {
+    state.rejectedTotal += batchSize;
+    const detail = {
+      batchIndex,
+      status,
+      size: batchSize,
+      error: ok ? 'Flagsmith did not account for every submitted event' : errorText || `HTTP ${status}`,
+    };
+    state.failedBatches.push(detail);
+    state.errors.push(detail);
+  }
+  return state;
+}
+
 async function evaluateIdentity(flagsmithUrl, devEnvKey, persona) {
   const res = await fetch(`${flagsmithUrl}/api/v1/identities/`, {
     method: 'POST',
@@ -284,6 +374,7 @@ async function evaluateIdentity(flagsmithUrl, devEnvKey, persona) {
     },
     body: JSON.stringify({
       identifier: persona.id,
+      transient: true,
       traits: [{ trait_key: 'persona_type', trait_value: persona.type }],
     }),
     signal: AbortSignal.timeout(10000),
@@ -292,14 +383,7 @@ async function evaluateIdentity(flagsmithUrl, devEnvKey, persona) {
     throw new Error(`SDK /api/v1/identities/ failed (${res.status}): ${await res.text()}`);
   }
   const data = await res.json();
-  const flag = (data.flags || []).find(
-    (f) => f.feature?.name === 'onboarding_experience_mode',
-  );
-  const val = flag?.feature_state_value;
-  if (val === 'variant_interactive_runner') {
-    return { variant: 'variant_interactive_runner', variantKey: 'variant_interactive_runner' };
-  }
-  return { variant: 'control_static_docs', variantKey: 'control' };
+  return parseFlagAssignment(data);
 }
 
 async function main() {
@@ -329,13 +413,15 @@ async function main() {
   const rng = xoshiro128ss(seed + 1000);
 
   if (!asJson) {
-    console.log(`Simulating ${phase} traffic (N=${cohort.length}, seed=${seed}) against ${flagsmithUrl}...`);
+    console.log(`Sending synthetic ${phase} traffic (N=${cohort.length}, seed=${seed}) against ${flagsmithUrl}...`);
   }
 
   let controlTrials = 0;
   let controlConversions = 0;
   let variantTrials = 0;
   let variantConversions = 0;
+  const unenrolled = { count: 0, byReason: {} };
+  const assignmentErrors = [];
   const eventQueue = [];
 
   // Evaluate identities via Flagsmith SDK in small concurrent batches
@@ -344,13 +430,34 @@ async function main() {
     const slice = cohort.slice(i, i + CONCURRENCY);
     const evaluated = await Promise.all(
       slice.map(async (persona) => {
-        const assignment = await evaluateIdentity(flagsmithUrl, devEnvKey, persona);
-        return { persona, assignment };
+        try {
+          const assignment = await evaluateIdentity(flagsmithUrl, devEnvKey, persona);
+          return { persona, assignment, error: null };
+        } catch (err) {
+          if (err.code === 'UNENROLLED' || err.code === 'FLAG_DISABLED') {
+            return { persona, assignment: null, error: err };
+          }
+          throw err;
+        }
       }),
     );
 
     const nowMs = Date.now();
-    for (const { persona, assignment } of evaluated) {
+    for (const { persona, assignment, error } of evaluated) {
+      if (error || !assignment) {
+        unenrolled.count++;
+        const code = error?.code || 'UNENROLLED';
+        unenrolled.byReason[code] = (unenrolled.byReason[code] || 0) + 1;
+        if (assignmentErrors.length < 10) {
+          assignmentErrors.push({
+            identifier: persona.id,
+            code,
+            error: error?.message || 'Identity not enrolled',
+          });
+        }
+        continue;
+      }
+
       const outcome = sampleOutcome(persona.type, assignment.variant, rng());
       if (assignment.variant === 'control_static_docs') {
         controlTrials++;
@@ -364,53 +471,90 @@ async function main() {
         event: '$flag_exposure',
         feature_name: 'onboarding_experience_mode',
         identifier: persona.id,
-        timestamp: nowMs,
+        timestamp: nowMs - 1,
         value: assignment.variantKey,
         traits: { persona_type: persona.type },
+        metadata: { traffic: 'synthetic' },
       });
 
       if (outcome.converted) {
         eventQueue.push({
           event: 'first_eval_success',
           identifier: persona.id,
-          timestamp: nowMs + Math.min(outcome.latencyMs, 60000),
+          timestamp: nowMs,
           value: outcome.latencyMs,
           traits: { persona_type: persona.type },
+          metadata: { traffic: 'synthetic' },
         });
       }
     }
   }
 
   // Post $flag_exposure & first_eval_success batches to /api/v1/events/
-  let acceptedTotal = 0;
-  let rejectedTotal = 0;
+  const batchState = {
+    acceptedTotal: 0,
+    rejectedTotal: 0,
+    failedBatches: [],
+    errors: [],
+  };
   const BATCH_SIZE = 50;
   for (let i = 0; i < eventQueue.length; i += BATCH_SIZE) {
+    const batchIndex = Math.floor(i / BATCH_SIZE);
     const batch = eventQueue.slice(i, i + BATCH_SIZE);
-    const evRes = await fetch(`${flagsmithUrl}/api/v1/events/`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Environment-Key': devEnvKey,
-      },
-      body: JSON.stringify({ events: batch }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (evRes.ok) {
-      const evData = await evRes.json();
-      acceptedTotal += evData.accepted || 0;
-      rejectedTotal += (evData.rejected || []).length;
-    } else {
-      const errText = await evRes.text();
-      if (!asJson) {
-        console.warn(`  /api/v1/events/ batch returned ${evRes.status}: ${errText}`);
+    try {
+      const evRes = await fetch(`${flagsmithUrl}/api/v1/events/`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Environment-Key': devEnvKey,
+        },
+        body: JSON.stringify({ events: batch }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (evRes.ok) {
+        const evData = await evRes.json();
+        applyEventBatchResponse(batchState, {
+          batchIndex,
+          batchSize: batch.length,
+          ok: true,
+          status: evRes.status,
+          data: evData,
+        });
+        if (Array.isArray(evData?.rejected) && evData.rejected.length > 0) {
+          console.error(
+            `  /api/v1/events/ batch #${batchIndex} rejected ${evData.rejected.length} events`,
+          );
+        }
+      } else {
+        const errText = await evRes.text();
+        applyEventBatchResponse(batchState, {
+          batchIndex,
+          batchSize: batch.length,
+          ok: false,
+          status: evRes.status,
+          errorText: errText,
+        });
+        console.error(
+          `  /api/v1/events/ batch #${batchIndex} failed (${evRes.status}): ${errText}`,
+        );
       }
+    } catch (err) {
+      applyEventBatchResponse(batchState, {
+        batchIndex,
+        batchSize: batch.length,
+        ok: false,
+        status: 0,
+        errorText: err.message,
+      });
+      console.error(
+        `  /api/v1/events/ batch #${batchIndex} request error: ${err.message}`,
+      );
     }
   }
 
   // Trigger Flagsmith experiment exposures + results refresh
   const refreshStatus = { exposures: 'skipped', results: 'skipped' };
-  if (experimentId && experimentId !== '0' && adminToken) {
+  if (experimentId && experimentId !== '0' && adminToken && eventQueue.length > 0) {
     const headers = {
       'Content-Type': 'application/json',
       Authorization: authHeader(adminToken),
@@ -435,14 +579,35 @@ async function main() {
     variantConversions,
   });
 
+  const allErrors = [...assignmentErrors, ...batchState.errors];
+  const hasFailures =
+    batchState.failedBatches.length > 0 ||
+    batchState.rejectedTotal > 0 ||
+    (unenrolled.byReason.FLAG_DISABLED || 0) > 0 ||
+    controlTrials + variantTrials === 0;
+
+  if (hasFailures) {
+    process.exitCode = 1;
+  }
+
   const summary = {
+    source: 'model_simulation_queued_to_flagsmith',
     phase,
     seed,
     totalIdentities: cohort.length,
+    evaluatedIdentities: controlTrials + variantTrials,
+    unenrolled,
     control: { trials: controlTrials, conversions: controlConversions },
     variant: { trials: variantTrials, conversions: variantConversions },
     bayesian,
-    events: { queued: eventQueue.length, accepted: acceptedTotal, rejected: rejectedTotal },
+    events: {
+      queued: eventQueue.length,
+      accepted: batchState.acceptedTotal,
+      rejected: batchState.rejectedTotal,
+      failedBatches: batchState.failedBatches.length,
+    },
+    failedBatches: batchState.failedBatches,
+    errors: allErrors,
     refreshStatus,
   };
 
@@ -450,13 +615,18 @@ async function main() {
     console.log(JSON.stringify(summary, null, 2));
   } else {
     console.log(`\nSimulation Summary (${phase}):`);
+    console.log(`  Source:   ${summary.source}`);
     console.log(`  Control:  ${controlConversions}/${controlTrials} = ${(bayesian.controlRate * 100).toFixed(1)}%`);
     console.log(`  Variant:  ${variantConversions}/${variantTrials} = ${(bayesian.variantRate * 100).toFixed(1)}%`);
     console.log(`  Lift:     ${(bayesian.lift * 100).toFixed(1)}%`);
     console.log(`  Win Prob: ${(bayesian.winProbability * 100).toFixed(1)}%`);
     console.log(`  95% CI:   [${bayesian.credibleInterval[0].toFixed(4)}, ${bayesian.credibleInterval[1].toFixed(4)}]`);
-    console.log(`  Events:   accepted=${acceptedTotal}, rejected=${rejectedTotal}`);
+    console.log(`  Unenrolled: ${unenrolled.count}`);
+    console.log(`  Events:   accepted=${batchState.acceptedTotal}, rejected=${batchState.rejectedTotal}, failedBatches=${batchState.failedBatches.length}`);
     console.log(`  Refresh:  exposures=${refreshStatus.exposures}, results=${refreshStatus.results}`);
+    if (allErrors.length > 0) {
+      console.error(`  Errors (${allErrors.length}):`, JSON.stringify(allErrors));
+    }
   }
 }
 

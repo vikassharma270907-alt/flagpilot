@@ -219,84 +219,122 @@ export default function SkillAuditView() {
       </section>
 
       {/* SkillSpector security check summary */}
-      {audit?.security && (
-        <section className="space-y-3">
-          <div className="flex items-center gap-2">
-            <Shield size={16} strokeWidth={1.5} className="text-[#94A3B8]" />
-            <h2 className="text-sm font-medium text-[#CBD5E1]">SkillSpector security scan</h2>
-          </div>
+      {audit?.security && (() => {
+        const sec = audit.security;
+        const isVerified = sec.status === 'verified';
+        const isUnavailable =
+          sec.status === 'unavailable' ||
+          sec.status === 'skipped' ||
+          sec.status === 'timeout' ||
+          !sec.status;
+        const hasMedium = (sec.medium || 0) > 0;
+        const hasHighOrCritical = (sec.critical || 0) > 0 || (sec.high || 0) > 0;
 
-          <div
-            className={`card p-4 space-y-3 status-rail ${
-              audit.security.passed ? 'status-rail--active' : 'status-rail--incident'
-            } pl-5`}
-          >
-            <div className="flex flex-wrap items-center gap-4 text-xs">
-              <span
-                className={`inline-flex items-center gap-1.5 font-medium ${
-                  audit.security.passed ? 'text-[#16A34A]' : 'text-[#F87171]'
-                }`}
-              >
-                {audit.security.passed ? (
-                  <CheckCircle size={14} strokeWidth={1.5} />
-                ) : (
-                  <AlertTriangle size={14} strokeWidth={1.5} />
-                )}
-                {audit.security.passed ? 'Zero critical or high risks' : 'Findings detected'}
-              </span>
+        let railClass = 'status-rail--caution';
+        if (isVerified && sec.passed && !hasMedium) {
+          railClass = 'status-rail--active';
+        } else if (hasHighOrCritical || (!sec.passed && !isUnavailable)) {
+          railClass = 'status-rail--incident';
+        } else {
+          railClass = 'status-rail--caution';
+        }
 
-              <span className="text-[#94A3B8] font-mono tabular-nums">
-                Critical:{' '}
-                <span className={audit.security.critical > 0 ? 'text-[#F87171]' : 'text-[#16A34A]'}>
-                  {audit.security.critical}
-                </span>
-              </span>
-              <span className="text-[#94A3B8] font-mono tabular-nums">
-                High:{' '}
-                <span className={audit.security.high > 0 ? 'text-[#F87171]' : 'text-[#16A34A]'}>
-                  {audit.security.high}
-                </span>
-              </span>
-              <span className="text-[#94A3B8] font-mono tabular-nums">
-                Medium:{' '}
-                <span className={audit.security.medium > 0 ? 'text-[#D97706]' : 'text-[#16A34A]'}>
-                  {audit.security.medium}
-                </span>
-              </span>
-              <span className="text-[#94A3B8] font-mono tabular-nums">
-                Low: <span className="text-[#CBD5E1]">{audit.security.low}</span>
-              </span>
+        let statusBadgeText = 'Scan unavailable / skipped';
+        if (isVerified && sec.passed) {
+          statusBadgeText = 'Zero critical or high risks';
+        } else if (sec.status === 'skipped') {
+          statusBadgeText = 'Scan skipped';
+        } else if (sec.status === 'timeout') {
+          statusBadgeText = 'Scan timed out';
+        } else if (sec.status === 'unavailable') {
+          statusBadgeText = 'Scan unavailable';
+        } else if (hasHighOrCritical) {
+          statusBadgeText = 'Critical/high findings detected';
+        } else if (hasMedium) {
+          statusBadgeText = 'Medium findings require caution';
+        } else {
+          statusBadgeText = 'Findings detected';
+        }
+
+        return (
+          <section className="space-y-3">
+            <div className="flex items-center gap-2">
+              <Shield size={16} strokeWidth={1.5} className="text-[#94A3B8]" />
+              <h2 className="text-sm font-medium text-[#CBD5E1]">SkillSpector security scan</h2>
             </div>
 
-            {audit.security.findings?.length > 0 && (
-              <div className="space-y-1.5">
-                {audit.security.findings.map((f, i) => (
-                  <div
-                    key={i}
-                    className="flex items-start gap-2.5 px-3 py-2 rounded-lg bg-[#1A1E2F] text-xs"
-                  >
-                    <span
-                      className={`shrink-0 px-1.5 py-0.5 rounded font-mono ${
-                        f.severity === 'critical' || f.severity === 'high'
-                          ? 'bg-[#DC2626]/10 text-[#F87171]'
-                          : f.severity === 'medium'
-                          ? 'bg-[#D97706]/10 text-[#D97706]'
-                          : 'bg-[#94A3B8]/10 text-[#CBD5E1]'
-                      }`}
-                    >
-                      {f.severity}
-                    </span>
-                    <div>
-                      <span className="font-mono text-[#F8FAFC]">{f.rule}</span>
-                      <span className="text-[#94A3B8] ml-2">{f.message}</span>
-                    </div>
-                  </div>
-                ))}
+            <div className={`card p-4 space-y-3 status-rail ${railClass} pl-5`}>
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                <span
+                  className={`inline-flex items-center gap-1.5 font-medium ${
+                    isVerified && sec.passed
+                      ? 'text-[#16A34A]'
+                      : hasHighOrCritical
+                      ? 'text-[#F87171]'
+                      : 'text-[#D97706]'
+                  }`}
+                >
+                  {isVerified && sec.passed ? (
+                    <CheckCircle size={14} strokeWidth={1.5} />
+                  ) : (
+                    <AlertTriangle size={14} strokeWidth={1.5} />
+                  )}
+                  {statusBadgeText}
+                </span>
+
+                <span className="text-[#94A3B8] font-mono tabular-nums">
+                  Critical:{' '}
+                  <span className={sec.critical > 0 ? 'text-[#F87171]' : 'text-[#16A34A]'}>
+                    {sec.critical ?? '—'}
+                  </span>
+                </span>
+                <span className="text-[#94A3B8] font-mono tabular-nums">
+                  High:{' '}
+                  <span className={sec.high > 0 ? 'text-[#F87171]' : 'text-[#16A34A]'}>
+                    {sec.high ?? '—'}
+                  </span>
+                </span>
+                <span className="text-[#94A3B8] font-mono tabular-nums">
+                  Medium:{' '}
+                  <span className={sec.medium > 0 ? 'text-[#D97706]' : 'text-[#16A34A]'}>
+                    {sec.medium ?? '—'}
+                  </span>
+                </span>
+                <span className="text-[#94A3B8] font-mono tabular-nums">
+                  Low: <span className="text-[#CBD5E1]">{sec.low ?? '—'}</span>
+                </span>
               </div>
-            )}
-          </div>
-        </section>
-      )}
+
+              {sec.findings?.length > 0 && (
+                <div className="space-y-1.5">
+                  {sec.findings.map((f, i) => (
+                    <div
+                      key={i}
+                      className="flex items-start gap-2.5 px-3 py-2 rounded-lg bg-[#1A1E2F] text-xs"
+                    >
+                      <span
+                        className={`shrink-0 px-1.5 py-0.5 rounded font-mono ${
+                          f.severity === 'critical' || f.severity === 'high'
+                            ? 'bg-[#DC2626]/10 text-[#F87171]'
+                            : f.severity === 'medium'
+                            ? 'bg-[#D97706]/10 text-[#D97706]'
+                            : 'bg-[#94A3B8]/10 text-[#CBD5E1]'
+                        }`}
+                      >
+                        {f.severity}
+                      </span>
+                      <div>
+                        <span className="font-mono text-[#F8FAFC]">{f.rule}</span>
+                        <span className="text-[#94A3B8] ml-2">{f.message}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        );
+      })()}
     </div>
   );
 }
